@@ -3,6 +3,7 @@
   --mark: #00857c; --over: #b3361f; --track: #ebe5e0; --serif: ui-serif, "New York", Georgia, serif; color-scheme: light; }
 @media (prefers-color-scheme: dark) { :root { --bg: #171412; --card: #262220; --soft: #312c29; --line: #3d3733; --ink: #f5f0ec; --muted: #aba098;
   --solid: #f5f0ec; --on-solid: #1b1816; --mark: #1fa89c; --over: #ff8a70; --track: #38322e; color-scheme: dark; } }
+html { overscroll-behavior-y: contain; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.45 Outfit, system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
 h1, h2, h3, p, dl, dd, figure { margin: 0; }
@@ -47,4 +48,10 @@ video { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-
 dialog { width: min(100vw - 20px, 480px); max-height: 86dvh; overflow: auto; border: 0; border-radius: 24px; padding: 22px; background: var(--card); color: var(--ink); } dialog::backdrop { background: rgb(20 14 10 / .5); }
 dialog form { display: grid; gap: 14px; } dialog h2 { font-size: 21px; overflow-wrap: anywhere; } dialog label { display: grid; gap: 5px; font-weight: 500; min-width: 0; } dialog select, dialog input { min-width: 0; }
 .huge { font-size: 32px; font-weight: 600; } .ends { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 4px; } .quiet { justify-self: start; min-height: 44px; }
+.card > h2.line small { font-weight: 400; } #addtodo { display: flex; gap: 8px; }
+.todos { list-style: none; margin: 8px 0 -8px; padding: 0; } .todos li { display: flex; align-items: center; } .todos li + li { border-top: 1px solid var(--line); }
+.todos label { flex: 1; min-width: 0; min-height: 48px; display: flex; gap: 12px; align-items: center; padding: 8px 0; } .todos span { min-width: 0; overflow-wrap: anywhere; } .todos input { flex: none; width: 22px; min-height: 22px; height: 22px; accent-color: var(--mark); }
+.todos button { min-width: 44px; min-height: 44px; margin-right: -12px; color: var(--muted); } .todos .done span { color: var(--muted); text-decoration: line-through; }
+#pull { position: fixed; z-index: 6; top: calc(env(safe-area-inset-top) - 44px); left: calc(50% - 20px); width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; background: var(--card); box-shadow: 0 2px 12px rgb(30 20 10 / .2); opacity: 0; pointer-events: none; }
+#pull i { width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid var(--track); border-top-color: var(--muted); } #pull.ready i { border-top-color: var(--mark); } #pull.busy i { animation: spin .8s linear infinite; } @keyframes spin { to { rotate: 1turn; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

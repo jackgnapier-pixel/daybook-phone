@@ -130,8 +130,12 @@ function rebuild() {
   };
   month(localDay().slice(0, 7));
   const applied = new Set(data.applied || []);
+  data.todos ||= [];
   for (const e of state.outbox) {
     if (applied.has(e.id)) continue;
+    if (e.op === "todo-add") { data.todos.push({ id: e.id, text: e.text, done: false }); continue; }
+    if (e.op === "todo-tick") { data.todos.forEach(t => { if (t.id === e.todo) t.done = e.done; }); continue; }
+    if (e.op === "todo-delete") { data.todos = data.todos.filter(t => t.id !== e.todo); continue; }
     if (e.op === "limit") { data.months.forEach(m => m.groups.forEach(g => { if (g.id === e.category_id) g.limit = e.cents; })); continue; }
     if (e.op === "add") {
       const t = { id: e.id, date: e.date, description: e.description, amount: e.amount, account: "Added on phone", category_id: e.category_id };
@@ -144,6 +148,7 @@ function rebuild() {
     if (e.op === "delete") data.transactions.splice(at, 1);
     else { t.category_id = e.category_id; tally(t, 1); }
   }
+  data.todos.sort((a, b) => a.done - b.done);
   data.transactions.sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
   const was = state.data?.months[state.month]?.month;
   state.data = data;
@@ -250,9 +255,12 @@ const TABS = { today: "Today", money: "Money", news: "Newspaper" };
 function draw() {
   $("#tabs").hidden = false;
   $("#tabs").innerHTML = Object.entries(TABS).map(([k, n]) => `<button data-tab="${k}" ${k === state.tab ? 'aria-current="page"' : ""}>${n}</button>`).join("");
+  const typing = $("#newtodo")?.value, focused = document.activeElement?.id === "newtodo";
   const open = $$("details[open][data-g]").map(d => d.dataset.g), y = scrollY;
   $("#page").innerHTML = { today, money, news }[state.tab]();
   $$("details[data-g]").forEach(d => { d.open = open.includes(d.dataset.g); });
+  if (typing && $("#newtodo")) $("#newtodo").value = typing;
+  if (focused) $("#newtodo")?.focus();
   scrollTo(0, y);
   showPhotos();
 }
@@ -267,11 +275,19 @@ function status() {
 const limitsLeft = m => m.groups.filter(g => g.limit).reduce((s, g) => s + g.limit - g.spent, 0);
 const daysLeft = m => { const [y, mo] = m.month.split("-").map(Number); return new Date(y, mo, 0).getDate() - +localDay().slice(8); };
 
+function todoCard() {
+  const list = state.data.todos, left = list.filter(t => !t.done).length;
+  return `<div class="card" id="todo"><h2 class="line"><span>To do</span>${list.length ? `<small>${left ? `${left} left` : "All done"}</small>` : ""}</h2>
+    <form id="addtodo"><input id="newtodo" maxlength="200" placeholder="Add something to do" aria-label="Add something to do" autocomplete="off" enterkeyhint="done"><button class="pill solid">Add</button></form>
+    <ul class="todos">${list.map(t => `<li data-todo="${esc(t.id)}" class="${t.done ? "done" : ""}"><label><input type="checkbox" ${t.done ? "checked" : ""}><span>${esc(t.text)}</span></label><button data-do="deltodo" aria-label="Delete ${esc(t.text)}">✕</button></li>`).join("")}</ul></div>`;
+}
+
 function today() {
   const m = state.data.months[latest(state.data)], b = state.brief, now = localDay().slice(0, 7) === m.month;
   const limited = m.groups.some(g => g.limit), left = limitsLeft(m);
   const fresh = b && b.date === localDay(), f = b?.first || {}, w = b?.weather?.[0], top = b?.news?.[0];
-  return `<div class="head"><h1>${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</h1><button class="pill solid" data-do="add">Add</button></div>${status()}
+  return `<div class="head"><h1>${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</h1><button class="pill solid" data-do="add">Add charge</button></div>${status()}
+    ${todoCard()}
     <div class="card"><p class="muted">${limited ? (left >= 0 ? "Left across your limits" : "Over your limits") : "Spent in " + monthName(m.month)}</p>
       <p class="big ${limited && left < 0 ? "over" : ""}">${usd(limited ? Math.abs(left) : m.spent)}</p>
       ${limited ? `<p>${usd(m.spent)} spent in ${monthName(m.month)}${now ? `, ${plural(daysLeft(m), "day")} to go` : ""}</p>` : ""}</div>
@@ -426,7 +442,7 @@ async function scan() {
 // ---------- Wiring ----------
 
 const attempt = async fn => { try { return await fn(); } catch (e) { toast(e instanceof Problem ? e.message : "Something went wrong. Try again."); } };
-const ACTIONS = { scan, add, edit, limit, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
+const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
   older: () => { state.month--; draw(); }, newer: () => { state.month++; draw(); } };
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]"), act = e.target.closest("[data-do]");
@@ -438,6 +454,46 @@ document.addEventListener("input", e => {
   state.query = e.target.value;
   $$("#txs > div").forEach(d => { d.hidden = !d.dataset.name.includes(state.query.toLowerCase()); });
 });
+document.addEventListener("change", e => {
+  const li = e.target.closest("[data-todo]");
+  if (li) attempt(() => change({ op: "todo-tick", todo: li.dataset.todo, done: e.target.checked }));
+});
+document.addEventListener("submit", e => {
+  if (e.target.id !== "addtodo") return;
+  e.preventDefault();
+  const text = $("#newtodo").value.trim();
+  $("#newtodo").value = "";
+  if (text) attempt(() => change({ op: "todo-add", text }));
+});
+
+// Swipe down from the top of Today to refresh. Home screen apps don't get the browser's own version.
+const pull = { from: null, far: 0 };
+const showPull = far => { const el = $("#pull"); el.style.translate = `0 ${far}px`; el.style.opacity = Math.min(1, far / 60); el.classList.toggle("ready", far >= 60); };
+addEventListener("touchstart", e => {
+  pull.from = state.data && state.tab === "today" && !state.pulling && scrollY <= 0 && e.touches.length === 1 && !$("#sheet").open
+    ? [e.touches[0].clientX, e.touches[0].clientY] : null;
+  pull.far = 0;
+}, { passive: true });
+addEventListener("touchmove", e => {
+  if (!pull.from) return;
+  const x = e.touches[0].clientX - pull.from[0], y = e.touches[0].clientY - pull.from[1];
+  if (!pull.far && (y < 0 || Math.abs(x) > Math.abs(y))) { pull.from = null; return; } // scrolling or swiping sideways
+  if (e.cancelable) e.preventDefault();
+  pull.far = Math.min(90, Math.max(1, y * .5));
+  showPull(pull.far);
+}, { passive: false });
+const letGo = async () => {
+  if (!pull.from) return;
+  pull.from = null;
+  if (pull.far < 60) return showPull(0);
+  state.pulling = true;
+  showPull(60); $("#pull").classList.add("busy");
+  await Promise.all([refresh(true), new Promise(r => setTimeout(r, 500))]);
+  $("#pull").classList.remove("busy"); showPull(0); state.pulling = false;
+};
+addEventListener("touchend", letGo);
+addEventListener("touchcancel", () => { pull.from = null; showPull(0); });
+
 document.addEventListener("visibilitychange", () => { if (!document.hidden && state.data && Date.now() - (state.checked || 0) > 30e3) refresh(); });
 $("#sheet").addEventListener("close", () => { if (state.data) draw(); }); // anything that arrived meanwhile
 addEventListener("online", () => { if (state.data) refresh(); });
