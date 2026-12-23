@@ -9,7 +9,6 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const usd = (cents, exact) => (cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: exact ? 2 : 0, maximumFractionDigits: exact ? 2 : 0 });
 const monthName = m => new Date(m + "-15T12:00").toLocaleDateString("en-US", { month: "long", year: "numeric" });
 const dayName = d => new Date(d + "T12:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
-const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const state = { tab: "today", data: null, brief: null, month: 0, query: "", problem: "", photos: {}, busy: false, copy: null, outbox: [] };
 
 // ---------- What is kept on this phone ----------
@@ -107,13 +106,13 @@ async function sendWaiting() {
   }
 }
 
-const NONE = { spent: 0, income: 0, net: 0, uncategorised: 0, ahead: [], current: false };
+const NONE = { spent: 0, income: 0, net: 0, uncategorised: 0, ahead: [], recurring: [], trend: [], current: false };
 function rebuild() {
   const data = structuredClone(state.copy), cats = Object.fromEntries(data.categories.map(c => [c.id, c]));
   const month = name => {
     let m = data.months.find(m => m.month === name);
     if (!m) { // a new month the computer hasn't summed up yet
-      m = { ...NONE, month: name, groups: data.months.at(-1).groups.map(g => ({ ...g, spent: 0 })) };
+      m = { ...NONE, month: name, groups: data.months.at(-1).groups.map(g => ({ ...g, spent: 0, subs: g.subs.filter(s => s.id !== g.id).map(s => ({ ...s, spent: 0 })) })) };
       data.months.push(m); data.months.sort((a, b) => a.month < b.month ? -1 : 1);
     }
     return m;
@@ -124,18 +123,44 @@ function rebuild() {
     else if (c?.kind === "expense" || (!c && t.amount < 0)) {
       m.spent -= amount;
       const g = c && m.groups.find(g => g.id === (c.parent_id || c.id));
-      if (g) g.spent -= amount; else m.uncategorised -= amount;
+      if (!g) m.uncategorised -= amount;
+      else {
+        g.spent -= amount;
+        let line = g.subs.find(s => s.id === c.id);
+        if (!line && g.subs.length) g.subs.push(line = { id: c.id, name: "Everything else", spent: 0 });
+        if (line) line.spent -= amount;
+      }
     }
     m.net = m.income - m.spent;
   };
   month(localDay().slice(0, 7));
   const applied = new Set(data.applied || []);
   data.todos ||= [];
+  state.old = !data.calendar; // an older Daybook on the Mac, which would lose what it doesn't know
+  const plan = data.calendar ||= { connected: false }, place = (ev, w) => Object.assign(ev, { allDay: w.allDay, start: w.start, end: w.allDay ? addDays(w.end, 1) : w.end });
+  data.fitness ||= { days: [], workouts: [], updated: null };
   for (const e of state.outbox) {
     if (applied.has(e.id)) continue;
     if (e.op === "todo-add") { data.todos.push({ id: e.id, text: e.text, done: false }); continue; }
     if (e.op === "todo-tick") { data.todos.forEach(t => { if (t.id === e.todo) t.done = e.done; }); continue; }
     if (e.op === "todo-delete") { data.todos = data.todos.filter(t => t.id !== e.todo); continue; }
+    if (e.op === "category-add") {
+      if (data.categories.some(c => c.parent_id === e.parent_id && c.name.toLowerCase() === e.name.toLowerCase())) continue;
+      data.categories.push(cats[e.id] = { id: e.id, parent_id: e.parent_id, name: e.name, kind: "expense" });
+      data.months.forEach(m => e.parent_id ? m.groups.find(g => g.id === e.parent_id)?.subs.push({ id: e.id, name: e.name, spent: 0 })
+        : m.groups.push({ id: e.id, name: e.name, spent: 0, limit: null, average: null, subs: [] }));
+      continue;
+    }
+    if (e.op.startsWith("event-")) {
+      if (!plan.events) continue;
+      const { when, ...rest } = e.event, on = plan.events.findIndex(x => x.id === rest.id && x.calendar === rest.calendar);
+      if (e.op === "event-add") {
+        const c = plan.calendars.find(c => c.id === rest.calendar);
+        plan.events.push(place({ ...rest, id: e.id.replaceAll("-", ""), calendarName: c?.name, color: c?.color || "#00857c", editable: true }, when));
+      } else if (on >= 0 && e.op === "event-delete") plan.events.splice(on, 1);
+      else if (on >= 0) { Object.assign(plan.events[on], rest); if (when) place(plan.events[on], when); }
+      continue;
+    }
     if (e.op === "limit") { data.months.forEach(m => m.groups.forEach(g => { if (g.id === e.category_id) g.limit = e.cents; })); continue; }
     if (e.op === "add") {
       const t = { id: e.id, date: e.date, description: e.description, amount: e.amount, account: "Added on phone", category_id: e.category_id };
@@ -150,6 +175,7 @@ function rebuild() {
   }
   data.todos.sort((a, b) => a.done - b.done);
   data.transactions.sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
+  cal.data = plan.connected ? plan : null;
   const was = state.data?.months[state.month]?.month;
   state.data = data;
   const at = data.months.findIndex(m => m.month === was);
@@ -251,13 +277,14 @@ function toast(text) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.classList.remove("on"); el.hidePopover(); }, 4000);
 }
 
-const TABS = { today: "Today", money: "Budget", news: "Newspaper" };
+const TABS = { today: "Today", calendar: "Calendar", money: "Budget", news: "Newspaper", fitness: "Fitness" };
 function draw() {
   $("#tabs").hidden = false;
   $("#tabs").innerHTML = Object.entries(TABS).map(([k, n]) => `<button data-tab="${k}" ${k === state.tab ? 'aria-current="page"' : ""}>${n}</button>`).join("");
   const typing = $("#newtodo")?.value, focused = document.activeElement?.id === "newtodo";
   const open = $$("details[open][data-g]").map(d => d.dataset.g), y = scrollY;
-  $("#page").innerHTML = { today, money, news }[state.tab]();
+  $("#page").innerHTML = { today, calendar, money, news, fitness }[state.tab]();
+  if (state.tab === "fitness") drawTrend();
   $$("details[data-g]").forEach(d => { d.open = open.includes(d.dataset.g); });
   if (typing && $("#newtodo")) $("#newtodo").value = typing;
   if (focused) $("#newtodo")?.focus();
@@ -270,56 +297,76 @@ function status() {
   const pending = unsent ? `${plural(unsent, "change")} will send when you're online. ` : sent ? `${plural(sent, "change")} waiting for Daybook to open on your computer. ` : "";
   const made = new Date(state.data.made), today = made.toDateString() === new Date().toDateString();
   const when = made.toLocaleString("en-US", { ...(!today && { month: "short", day: "numeric" }), hour: "numeric", minute: "2-digit" });
-  return `<p class="state">${state.problem ? esc(state.problem.replace(/\.$/, "")) + ". " : ""}${pending}Sent from your computer ${today ? "today at " : ""}${when} <button data-do="refresh">Refresh</button></p>`;
+  return `<p class="state">${state.problem ? esc(state.problem.replace(/\.$/, "")) + ". " : ""}${state.data.problem ? esc(state.data.problem) + " " : ""}${pending}Sent from your computer ${today ? "today at " : ""}${when} <button data-do="refresh">Refresh</button></p>`;
 }
 const limitsLeft = m => m.groups.filter(g => g.limit).reduce((s, g) => s + g.limit - g.spent, 0);
 const daysLeft = m => { const [y, mo] = m.month.split("-").map(Number); return new Date(y, mo, 0).getDate() - +localDay().slice(8); };
 
 function todoCard() {
   const list = state.data.todos, left = list.filter(t => !t.done).length;
-  return `<div class="card" id="todo"><h2 class="line"><span>To do</span>${list.length ? `<small>${left ? `${left} left` : "All done"}</small>` : ""}</h2>
+  return `<div class="card" id="todo"><header><h2>To do</h2>${list.length ? `<span class="muted">${left ? `${left} left` : "All done"}</span>` : ""}</header>
     <form id="addtodo"><input id="newtodo" maxlength="200" placeholder="Add something to do" aria-label="Add something to do" autocomplete="off" enterkeyhint="done"><button class="pill solid">Add</button></form>
     <ul class="todos">${list.map(t => `<li data-todo="${esc(t.id)}" class="${t.done ? "done" : ""}"><label><input type="checkbox" ${t.done ? "checked" : ""}><span>${esc(t.text)}</span></label><button data-do="deltodo" aria-label="Delete ${esc(t.text)}">✕</button></li>`).join("")}</ul></div>`;
 }
 
 function today() {
-  const m = state.data.months[latest(state.data)], b = state.brief, now = localDay().slice(0, 7) === m.month;
-  const limited = m.groups.some(g => g.limit), left = limitsLeft(m);
-  const fresh = b && b.date === localDay(), f = b?.first || {}, w = b?.weather?.[0], top = b?.news?.[0];
-  return `<div class="head"><h1>${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</h1><button class="pill solid" data-do="add">Add charge</button></div>${status()}
+  const b = state.brief, fresh = b && b.date === localDay(), f = b?.first || {}, w = b?.weather?.[0], top = b?.news?.find(s => s.section !== BUSINESS);
+  const ahead = fresh ? hoursAhead(b.weather_hourly?.hours || []) : [], c = cal.data;
+  return `<div class="bar"><h1>${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</h1></div>${status()}
     ${todoCard()}
-    <div class="card"><p class="muted">${limited ? (left >= 0 ? "Left across your limits" : "Over your limits") : "Spent in " + monthName(m.month)}</p>
-      <p class="big ${limited && left < 0 ? "over" : ""}">${usd(limited ? Math.abs(left) : m.spent)}</p>
-      ${limited ? `<p>${usd(m.spent)} spent in ${monthName(m.month)}${now ? `, ${plural(daysLeft(m), "day")} to go` : ""}</p>` : ""}</div>
-    ${m.ahead.length ? `<div class="card"><h2>Running higher than usual</h2><div class="rows">${m.ahead.slice(0, 3).map(a => `<div class="line"><span>${esc(a.name)}<small>Usually ${usd(a.usual)}${m.current ? " by now" : ""}</small></span><span class="num">+${usd(a.extra)}</span></div>`).join("")}</div></div>` : ""}
-    ${fresh ? `<div class="card"><h2>Your day</h2><p>${esc(f.title)}</p>${f.time || f.place ? `<p class="muted">${esc([f.time, f.place].filter(Boolean).join(", "))}</p>` : ""}${f.leave ? `<p>${esc(f.leave)}</p>` : ""}
-      ${(b.day || []).length ? `<div class="rows" style="margin-top:12px">${b.day.map(d => `<div><strong>${esc(d.when)}</strong> ${esc(d.what)}</div>`).join("")}</div>` : ""}</div>
-      ${w ? `<div class="card"><h2>${esc(w.place)} weather</h2><p>${esc(w.later)}</p></div>` : ""}` : ""}
-    ${top ? `<div class="card paper"><h2>${fresh ? "Top story" : "From your last edition, " + esc(b.date_label)}</h2>${story(top)}</div>` : ""}`;
+    ${top ? `<div class="card front paper"><header><h2>${fresh ? "Top story" : "From your last edition"}</h2><button class="link" data-tab="news">Open the newspaper</button></header>${story(top)}${market(b.market)}</div>` : ""}
+    ${c ? `<div class="card">${yourDay(c.events, fresh ? f.leave : "", `<button class="link" data-tab="calendar">Open calendar</button>`)}</div>`
+      : fresh ? `<div class="card"><header><h2>Your day</h2></header><p>${esc(f.title)}</p>${f.time || f.place ? `<p class="muted">${esc([f.time, f.place].filter(Boolean).join(", "))}</p>` : ""}${f.leave ? `<p>${esc(f.leave)}</p>` : ""}
+        ${(b.day || []).length ? `<div class="list">${b.day.map(d => `<div><span>${esc(d.what)}</span><span class="muted">${esc(d.when)}</span></div>`).join("")}</div>` : ""}</div>` : ""}
+    ${fresh && w ? `<div class="card"><header><h2>${esc(w.place)} weather</h2></header><p>${esc(w.later)}</p>${ahead.length ? hourCards(ahead, true) : ""}</div>` : ""}`;
+}
+
+function calendar() {
+  cal.day ||= localDay(); cal.month ||= cal.day.slice(0, 7);
+  const c = cal.data;
+  if (!c) return `<div class="bar"><h1>Calendar</h1></div>${status()}<div class="card empty"><h2>Your Google Calendar</h2><p>Connect it under Calendar in Daybook on your computer, and it will show here too.</p></div>`;
+  const last = shift(c.end.slice(0, 7), -1);
+  return `<div class="bar"><h1>${new Date(cal.month + "-15T12:00").toLocaleDateString("en-US", { month: "short", year: "numeric" })}</h1>
+      <button class="pill" data-do="calmove" data-by="-1" aria-label="Previous month" ${cal.month > c.start.slice(0, 7) ? "" : "disabled"}>‹</button><button class="pill" data-do="calmove" data-by="1" aria-label="Next month" ${cal.month < last ? "" : "disabled"}>›</button>
+      <button class="pill" data-do="caltoday">Today</button><button class="pill solid" data-do="newevent" aria-label="Add event">Add</button></div>${status()}
+    ${c.error ? `<div class="card"><p>${esc(c.error)}</p></div>` : ""}
+    ${calendarBody(cal.month === last ? `<p class="muted synced">Your phone keeps events through ${monthName(last)}.</p>` : "")}`;
+}
+
+function fitness() {
+  const f = state.data.fitness, when = f.updated && new Date(f.updated).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return `<div class="bar"><h1>Fitness</h1></div>${status()}${f.updated ? fitnessBody(f, `<p class="muted synced">Your computer last heard from Garmin ${when}.</p>`)
+    : `<div class="card empty"><h2>Your Garmin data</h2><p>Connect it under Fitness in Daybook on your computer, and it will show here too.</p></div>`}`;
 }
 
 function money() {
   const all = state.data.months, m = all[state.month], left = limitsLeft(m), limited = m.groups.some(g => g.limit);
   const cats = Object.fromEntries(state.data.categories.map(c => [c.id, c]));
   const txs = state.data.transactions.filter(t => t.date.startsWith(m.month));
-  const group = t => { const c = cats[t.category_id]; return c ? c.parent_id || c.id : null; };
   const label = t => cats[t.category_id]?.name || "Needs a category";
   const tx = t => `<button class="line tx" data-do="edit" data-id="${t.id}"><span>${esc(t.description)}<small>${dayName(t.date)}, ${esc(label(t))}</small></span><span class="num">${t.amount > 0 ? "+" : ""}${usd(Math.abs(t.amount), true)}</span></button>`;
-  const groups = [...m.groups].sort((a, b) => b.spent - a.spent).map(g => {
-    const hot = g.limit && g.spent > g.limit, mine = txs.filter(t => group(t) === g.id);
+  const charges = id => { const mine = txs.filter(t => t.category_id === id && (id !== null || t.amount < 0)); return mine.length ? mine.map(tx).join("") : `<p class="muted">Nothing this month.</p>`; };
+  const groups = m.groups.map(g => {
+    const hot = g.limit && g.spent > g.limit;
+    const hint = g.limit ? (hot ? `<span class="over">${usd(g.spent - g.limit)} over your limit</span>` : `${usd(g.limit - g.spent)} left`) : g.average ? `Usually ${usd(g.average)} a month` : "";
     return `<details data-g="${g.id}"><summary><span class="line"><span class="name">${esc(g.name)}</span><span class="num">${usd(g.spent)}${g.limit ? `<span class="muted"> of ${usd(g.limit)}</span>` : ""}</span></span>
-      ${g.limit ? `<span class="meter ${hot ? "hot" : ""}"><i style="width:${Math.max(0, Math.min(100, g.spent / g.limit * 100))}%"></i></span>` : ""}</summary>
-      <div class="inside">${mine.length ? mine.map(tx).join("") : `<p class="muted">Nothing this month.</p>`}<button class="pill" data-do="limit" data-id="${g.id}">${g.limit ? "Change limit" : "Set a limit"}</button></div></details>`;
+      ${g.limit ? `<span class="meter ${hot ? "hot" : ""}"><i style="width:${Math.max(0, Math.min(100, g.spent / g.limit * 100))}%"></i></span>` : ""}${hint ? `<small class="hint">${hint}</small>` : ""}</summary>
+      <div class="inside">${g.subs.length ? g.subs.map(s => `<details class="sub" data-g="s${s.id}"><summary><span class="line"><span class="name">${esc(s.name)}</span><span class="num">${usd(s.spent, true)}</span></span></summary><div class="inside">${charges(s.id)}</div></details>`).join("") : charges(g.id)}
+        <div class="ends"><button class="pill" data-do="limit" data-id="${g.id}">${g.limit ? "Change limit" : "Set a limit"}</button><button class="pill" data-do="category" data-id="${g.id}">Add subcategory</button></div></div></details>`;
   }).join("");
-  const q = state.query.toLowerCase();
-  return `<div class="head month"><h1>${monthName(m.month)}</h1><button class="pill" data-do="older" aria-label="Earlier month" ${state.month ? "" : "disabled"}>‹</button>
-      <button class="pill" data-do="newer" aria-label="Later month" ${state.month < latest(state.data) ? "" : "disabled"}>›</button><button class="pill solid" data-do="add">Add</button></div>${status()}
+  const q = state.query.toLowerCase(), tall = Math.max(1, ...m.trend.map(t => t.spent));
+  return `<div class="bar"><h1>${monthName(m.month)}</h1><button class="pill" data-do="older" aria-label="Previous month" ${state.month ? "" : "disabled"}>‹</button>
+      <button class="pill" data-do="newer" aria-label="Next month" ${state.month < latest(state.data) ? "" : "disabled"}>›</button><button class="pill solid" data-do="add" aria-label="Add by hand">Add</button></div>${status()}
     <div class="card"><p class="muted">Spent</p><p class="big">${usd(m.spent)}</p>
-      <p>${limited ? (left >= 0 ? `${usd(left)} left across your limits` : `<span class="over">${usd(-left)} over your limits</span>`) : ""}</p></div>
+      <p>${limited ? `${left >= 0 ? `${usd(left)} left across your limits` : `<span class="over">${usd(-left)} over your limits</span>`}${m.month === localDay().slice(0, 7) ? `, ${plural(daysLeft(m), "day")} to go` : ""}` : ""}</p></div>
     <div class="two"><div class="card"><span class="muted">Income</span><strong>${usd(m.income)}</strong></div><div class="card"><span class="muted">Net</span><strong class="${m.net < 0 ? "over" : ""}">${usd(m.net)}</strong></div></div>
-    <div class="card"><h2>Where it went</h2><div class="rows">${groups || `<p class="muted">Nothing added for this month.</p>`}
-      ${m.uncategorised ? `<details data-g="none"><summary><span class="line"><span class="name">Needs a category</span><span class="num">${usd(m.uncategorised)}</span></span></summary><div class="inside">${txs.filter(t => t.category_id === null).map(tx).join("")}</div></details>` : ""}</div></div>
-    <div class="card"><h2>All charges</h2><input id="q" type="search" placeholder="Search this month" aria-label="Search this month's charges" value="${esc(state.query)}">
+    <div class="card"><header><h2>Where it went</h2><button class="link" data-do="category">Add category</button></header><div class="rows">${groups}
+      ${m.uncategorised ? `<details data-g="none"><summary><span class="line"><span class="name">Needs a category</span><span class="num">${usd(m.uncategorised)}</span></span></summary><div class="inside">${charges(null)}</div></details>` : ""}</div></div>
+    ${m.ahead.length ? `<div class="card"><header><h2>Running higher than usual</h2></header><div class="list">${m.ahead.map(a => `<div><span>${esc(a.name)}<small>${usd(a.now)}, usually ${usd(a.usual)}${m.current ? " by now" : ""}</small></span><span class="num">+${usd(a.extra)}</span></div>`).join("")}</div></div>` : ""}
+    ${m.recurring.length ? `<div class="card"><header><h2>Repeat charges</h2><span class="muted">${usd(m.recurring.reduce((s, r) => s + r.amount, 0))} a month</span></header>
+      <div class="list">${m.recurring.map(r => `<div><span>${esc(r.name)}<small>${usd(r.yearly)} a year</small></span><span class="num">${usd(r.amount, true)}</span></div>`).join("")}</div></div>` : ""}
+    ${m.trend.filter(t => t.has_data).length > 1 ? `<div class="card"><header><h2>Spending by month</h2></header><div class="bars">${m.trend.map(t => `<div><span class="num">${t.has_data ? usd(t.spent) : ""}</span><i class="${t.month === m.month ? "" : "soft"}" style="height:${Math.max(0, t.spent) / tall * 120}px"></i><small>${new Date(t.month + "-15T12:00").toLocaleDateString("en-US", { month: "short" })}</small></div>`).join("")}</div></div>` : ""}
+    <div class="card"><header><h2>Transactions</h2></header><input id="q" type="search" placeholder="Search" aria-label="Search this month's charges" value="${esc(state.query)}">
       <div class="rows" id="txs" style="margin-top:14px">${txs.map(t => `<div data-name="${esc(t.description.toLowerCase())}" ${t.description.toLowerCase().includes(q) ? "" : "hidden"}>${tx(t)}</div>`).join("")}</div></div>`;
 }
 
@@ -332,15 +379,17 @@ function story(s, tag, cls = "") {
 
 function news() {
   const b = state.brief;
-  if (!b) return `<div class="head"><h1>Newspaper</h1></div><div class="card"><h2>No edition yet</h2><p class="muted">${esc(state.newsProblem || "If the newspaper is connected on your computer, it will show here. Otherwise connect it there, then scan the phone code again.")}</p></div>`;
-  const f = b.first || {}, [lead, ...rest] = b.news || [], hours = b.weather_hourly?.hours || [];
+  if (!b) return `<div class="bar"><h1>Newspaper</h1></div><div class="card"><h2>No edition yet</h2><p class="muted">${esc(state.newsProblem || "If the newspaper is connected on your computer, it will show here. Otherwise connect it there, then scan the phone code again.")}</p></div>`;
+  const f = b.first || {}, business = (b.news || []).filter(s => s.section === BUSINESS), [lead, ...rest] = (b.news || []).filter(s => s.section !== BUSINESS), hours = b.weather_hourly?.hours || [];
   const block = (title, html) => html ? `<section><h2>${esc(title)}</h2>${html}</section>` : "";
   return `<div class="card paper"><header class="mast"><h1>The Daybook</h1><p class="muted">${esc(b.updated_label || b.date_label)}</p></header>
     ${b.date !== localDay() ? `<p class="muted" style="margin-top:12px">Today's edition isn't in yet, so this is the latest one.</p>` : ""}
     ${block("Your day", `<h3>${esc(f.title || "Nothing on your calendar today")}</h3>${f.time || f.place ? `<p>${esc([f.time, f.place].filter(Boolean).join(", "))}</p>` : ""}${f.leave ? `<p><strong>${esc(f.leave)}</strong></p>` : ""}${f.leave_note ? `<p>${esc(f.leave_note)}</p>` : ""}
       ${(b.day || []).length ? `<dl style="margin-top:12px">${b.day.map(d => `<dt>${esc(d.when)}</dt><dd>${esc(d.what)}${d.where ? `<small>${esc(d.where)}</small>` : ""}</dd>`).join("")}</dl>` : ""}`)}
     ${block("Weather", (b.weather || []).map(w => `<h3>${esc(w.place)}: ${esc(w.now)}</h3><p>${esc(w.later)}</p><p class="muted">${esc(w.ahead)}</p>`).join("") +
-      (hours.length ? `<div class="hours" tabindex="0" role="region" aria-label="Hourly forecast">${hours.map(h => `<div><small>${esc(h.day)}</small>${esc(h.time)}<strong>${esc(h.temp)}°</strong><small>${esc(h.cond)}</small><small>${+h.pop ? esc(h.pop) + "% rain" : ""}</small></div>`).join("")}</div>` : ""))}
+      (hours.length ? hourCards(hours) : ""))}
+    ${market(b.market)}
+    ${block(BUSINESS, business.map(s => story(s)).join(""))}
     ${lead ? block("Top story", story(lead, lead.section, "lead")) : ""}
     ${[...new Set(rest.map(s => s.section))].map(sec => block(sec, rest.filter(s => s.section === sec).map(s => story(s)).join(""))).join("")}
     ${block("Your teams", (b.sports?.teams || []).map(s => story(s, s.team)).join(""))}
@@ -354,6 +403,7 @@ const toCents = text => {
   const t = String(text).replace(/[$,\s]/g, "");
   return /^\d*\.?\d{0,2}$/.test(t) && /\d/.test(t) ? Math.round(parseFloat(t) * 100) : null;
 };
+const catId = v => /^\d+$/.test(v) ? +v : v || null; // one just added here has a temporary, lettered id
 function options(selected, none) {
   const all = state.data.categories, opt = (c, name) => `<option value="${c.id}" ${c.id === selected ? "selected" : ""}>${esc(name)}</option>`;
   return `<option value="">${none}</option>` + all.filter(c => !c.parent_id).map(g => {
@@ -377,7 +427,7 @@ function add() {
     const amount = toCents(f.amount.value), description = f.name.value.trim();
     if (!amount) throw new Problem("Type the amount as a number, like 12.50.");
     if (!description) throw new Problem("Give it a name.");
-    return { op: "add", date: f.date.value, description, amount: amount * +f.sign.value, category_id: +f.cat.value || null };
+    return { op: "add", date: f.date.value, description, amount: amount * +f.sign.value, category_id: catId(f.cat.value) };
   });
   $("#sheet [name=amount]").focus();
 }
@@ -386,14 +436,14 @@ function edit(b) {
   const which = { transaction: t.id, date: t.date, amount: t.amount, description: t.description };
   const d = sheet(t.description, `<p class="big">${t.amount > 0 ? "+" : ""}${usd(Math.abs(t.amount), true)}</p><p class="muted">${dayName(t.date)}, ${esc(t.account)}</p>
     <label>Category<select name="cat">${options(t.category_id, "Needs a category")}</select></label><button type="button" class="quiet over">Delete this charge</button>`, "Save",
-    f => { const cat = +f.cat.value || null; return cat === t.category_id ? null : { op: "category", ...which, category_id: cat }; });
+    f => { const cat = catId(f.cat.value); return cat === t.category_id ? null : { op: "category", ...which, category_id: cat }; });
   $(".quiet", d).onclick = e => attempt(async () => {
     if (!e.target.dataset.sure) { e.target.dataset.sure = "1"; e.target.textContent = "Tap again to delete"; return; }
     d.close(); if (await change({ op: "delete", ...which })) toast("Deleted");
   });
 }
 function limit(b) {
-  const g = state.data.months[state.month].groups.find(g => g.id === +b.dataset.id);
+  const g = state.data.months[state.month].groups.find(g => String(g.id) === b.dataset.id);
   sheet(`${g.name} limit`, `<label>Each month<input name="amount" class="huge" inputmode="decimal" placeholder="None" autocomplete="off" value="${g.limit ? g.limit / 100 : ""}"></label>
     <p class="muted">${g.average ? `You usually spend ${usd(g.average)} a month. ` : ""}Leave it empty for no limit.</p>`, "Save", f => {
     const text = f.amount.value.trim(), cents = text ? toCents(text) : null;
@@ -401,6 +451,24 @@ function limit(b) {
     return cents === (g.limit || null) ? null : { op: "limit", category_id: g.id, cents };
   });
 }
+
+function category(b) {
+  const parents = state.data.categories.filter(c => !c.parent_id && c.kind === "expense");
+  sheet("Add category", `<label>Name<input name="name" maxlength="60" autocomplete="off" required></label>
+    <label>Where it goes<select name="parent"><option value="">On its own</option>${parents.map(c => `<option value="${c.id}" ${String(c.id) === b.dataset.id ? "selected" : ""}>Inside ${esc(c.name)}</option>`).join("")}</select></label>`, "Add", f => {
+    const name = f.name.value.trim(), parent_id = catId(f.parent.value);
+    if (state.old) throw new Problem("Update Daybook on your computer first, then you can add categories here.");
+    if (!name) throw new Problem("Give the category a name.");
+    if (state.data.categories.some(c => c.parent_id === parent_id && c.name.toLowerCase() === name.toLowerCase())) throw new Problem("You already have that one.");
+    return { op: "category-add", name, parent_id };
+  });
+  $("#sheet [name=name]").focus();
+}
+
+// What the shared calendar and fitness screens need from this app.
+const openSheet = html => { const d = $("#sheet"); d.innerHTML = html; if (!d.open) d.showModal(); return d; };
+const saveEvent = (method, event, title) => change({ op: { POST: "event-add", PATCH: "event-edit", DELETE: "event-delete" }[method], name: title || event.title, event });
+const show = () => draw(), calShow = () => draw(), fitShow = () => draw();
 
 // ---------- Connecting ----------
 
@@ -442,7 +510,7 @@ async function scan() {
 // ---------- Wiring ----------
 
 const attempt = async fn => { try { return await fn(); } catch (e) { toast(e instanceof Problem ? e.message : "Something went wrong. Try again."); } };
-const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
+const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, category, ...CAL_ACTIONS, ...FIT_ACTIONS, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
   older: () => { state.month--; draw(); }, newer: () => { state.month++; draw(); } };
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]"), act = e.target.closest("[data-do]");

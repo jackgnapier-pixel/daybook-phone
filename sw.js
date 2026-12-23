@@ -1,6 +1,6 @@
 // Keeps the app's own files so it opens without a connection. It never touches your data.
 const CACHE = "daybook-shell";
-const FILES = ["./", "app.css", "app.js", "jsQR.js", "outfit.woff2", "icon-180.png", "icon-192.png", "icon-512.png", "manifest.webmanifest"];
+const FILES = ["./", "app.css", "shared.css", "app.js", "shared.js", "jsQR.js", "outfit.woff2", "icon-180.png", "icon-192.png", "icon-512.png", "manifest.webmanifest"];
 
 self.addEventListener("install", e => e.waitUntil(
   caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: "reload" })))).then(() => skipWaiting())));
