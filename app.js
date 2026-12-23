@@ -136,6 +136,7 @@ function rebuild() {
   month(localDay().slice(0, 7));
   const applied = new Set(data.applied || []);
   data.todos ||= [];
+  state.dated = !(data.version >= 2);
   state.old = !data.calendar; // an older Daybook on the Mac, which would lose what it doesn't know
   const plan = data.calendar ||= { connected: false }, place = (ev, w) => Object.assign(ev, { allDay: w.allDay, start: w.start, end: w.allDay ? addDays(w.end, 1) : w.end });
   data.fitness ||= { days: [], workouts: [], updated: null };
@@ -151,13 +152,33 @@ function rebuild() {
         : m.groups.push({ id: e.id, name: e.name, spent: 0, limit: null, average: null, subs: [] }));
       continue;
     }
+    if (e.op === "category-delete") {
+      const gone = new Set(data.categories.filter(c => c.id === e.category_id || c.parent_id === e.category_id).map(c => c.id)), was = cats[e.category_id], to = cats[e.move_to];
+      if (!was) continue;
+      data.transactions.forEach(t => { if (gone.has(t.category_id)) t.category_id = to ? to.id : null; });
+      data.categories = data.categories.filter(c => !gone.has(c.id)); gone.forEach(id => delete cats[id]);
+      for (const m of data.months) {
+        const g = m.groups.find(g => g.id === (was.parent_id || was.id));
+        if (!g) continue;
+        const moved = was.parent_id ? g.subs.find(s => s.id === was.id)?.spent || 0 : g.spent;
+        if (was.parent_id) { g.subs = g.subs.filter(s => s.id !== was.id); g.spent -= moved; } else m.groups = m.groups.filter(x => x !== g);
+        m.ahead = m.ahead.filter(a => !gone.has(a.id));
+        const into = to && m.groups.find(g => g.id === (to.parent_id || to.id));
+        if (!into) { m.uncategorised += moved; continue; }
+        into.spent += moved;
+        let line = into.subs.find(s => s.id === to.id);
+        if (!line && into.subs.length && moved) into.subs.push(line = { id: to.id, name: "Everything else", spent: 0 });
+        if (line) line.spent += moved;
+      }
+      continue;
+    }
     if (e.op.startsWith("event-")) {
       if (!plan.events) continue;
       const { when, ...rest } = e.event, on = plan.events.findIndex(x => x.id === rest.id && x.calendar === rest.calendar);
       if (e.op === "event-add") {
         const c = plan.calendars.find(c => c.id === rest.calendar);
-        plan.events.push(place({ ...rest, id: e.id.replaceAll("-", ""), calendarName: c?.name, color: c?.color || "#00857c", editable: true }, when));
-      } else if (on >= 0 && e.op === "event-delete") plan.events.splice(on, 1);
+        plan.events.push(place({ ...rest, id: e.id.replaceAll("-", ""), calendarName: c?.name, color: c?.color || "#00857c", editable: true, removable: true, host: true }, when));
+      } else if (e.op === "event-delete") plan.events = plan.events.filter(x => x.calendar !== rest.calendar || (x.id !== rest.id && !(rest.series && x.series === rest.series)));
       else if (on >= 0) { Object.assign(plan.events[on], rest); if (when) place(plan.events[on], when); }
       continue;
     }
@@ -351,8 +372,8 @@ function money() {
     const hint = g.limit ? (hot ? `<span class="over">${usd(g.spent - g.limit)} over your limit</span>` : `${usd(g.limit - g.spent)} left`) : g.average ? `Usually ${usd(g.average)} a month` : "";
     return `<details data-g="${g.id}"><summary><span class="line"><span class="name">${esc(g.name)}</span><span class="num">${usd(g.spent)}${g.limit ? `<span class="muted"> of ${usd(g.limit)}</span>` : ""}</span></span>
       ${g.limit ? `<span class="meter ${hot ? "hot" : ""}"><i style="width:${Math.max(0, Math.min(100, g.spent / g.limit * 100))}%"></i></span>` : ""}${hint ? `<small class="hint">${hint}</small>` : ""}</summary>
-      <div class="inside">${g.subs.length ? g.subs.map(s => `<details class="sub" data-g="s${s.id}"><summary><span class="line"><span class="name">${esc(s.name)}</span><span class="num">${usd(s.spent, true)}</span></span></summary><div class="inside">${charges(s.id)}</div></details>`).join("") : charges(g.id)}
-        <div class="ends"><button class="pill" data-do="limit" data-id="${g.id}">${g.limit ? "Change limit" : "Set a limit"}</button><button class="pill" data-do="category" data-id="${g.id}">Add subcategory</button></div></div></details>`;
+      <div class="inside">${g.subs.length ? g.subs.map(s => `<details class="sub" data-g="s${s.id}"><summary><span class="line"><span class="name">${esc(s.name)}</span><span class="num">${usd(s.spent, true)}</span></span></summary><div class="inside">${charges(s.id)}${s.id === g.id ? "" : `<button class="link" data-do="delcat" data-id="${s.id}">Delete ${esc(s.name)}</button>`}</div></details>`).join("") : charges(g.id)}
+        <div class="ends"><button class="pill" data-do="limit" data-id="${g.id}">${g.limit ? "Change limit" : "Set a limit"}</button><button class="pill" data-do="category" data-id="${g.id}">Add subcategory</button></div><button class="link" data-do="delcat" data-id="${g.id}">Delete category</button></div></details>`;
   }).join("");
   const q = state.query.toLowerCase(), tall = Math.max(1, ...m.trend.map(t => t.spent));
   return `<div class="bar"><h1>${monthName(m.month)}</h1><button class="pill" data-do="older" aria-label="Previous month" ${state.month ? "" : "disabled"}>‹</button>
@@ -465,6 +486,11 @@ function category(b) {
   $("#sheet [name=name]").focus();
 }
 
+function delcat(b) {
+  if (state.dated) throw new Problem("Update Daybook on your computer first, then you can delete categories here.");
+  deleteCategorySheet(state.data.categories.find(c => String(c.id) === b.dataset.id), state.data.categories, e => change({ op: "category-delete", ...e }));
+}
+
 // What the shared calendar and fitness screens need from this app.
 const openSheet = html => { const d = $("#sheet"); d.innerHTML = html; if (!d.open) d.showModal(); return d; };
 const saveEvent = (method, event, title) => change({ op: { POST: "event-add", PATCH: "event-edit", DELETE: "event-delete" }[method], name: title || event.title, event });
@@ -510,7 +536,7 @@ async function scan() {
 // ---------- Wiring ----------
 
 const attempt = async fn => { try { return await fn(); } catch (e) { toast(e instanceof Problem ? e.message : "Something went wrong. Try again."); } };
-const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, category, ...CAL_ACTIONS, ...FIT_ACTIONS, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
+const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, category, delcat, ...CAL_ACTIONS, ...FIT_ACTIONS, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
   older: () => { state.month--; draw(); }, newer: () => { state.month++; draw(); } };
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]"), act = e.target.closest("[data-do]");

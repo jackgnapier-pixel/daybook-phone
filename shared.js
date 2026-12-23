@@ -20,9 +20,10 @@ const hourCards = (hours, now) => `<div class="hours" tabindex="0" role="region"
   ${now && !i ? "Now" : esc(h.time)}<strong>${esc(h.temp)}°</strong><small>${esc(h.cond)}</small><small>${+h.pop ? esc(h.pop) + "% rain" : ""}</small></div>`).join("")}</div>`;
 
 // The last full trading day, as the morning edition reported it.
+const YAHOO = { "S&P 500": "^GSPC", Dow: "^DJI", Nasdaq: "^IXIC" };
 const market = m => !m?.indexes?.length ? "" : `<section class="market"><h2>The market on ${esc(m.day)}</h2>
-  <div>${m.indexes.map(x => `<p><span class="muted">${esc(x.name)}</span><strong class="num">${esc(x.close)}</strong><span class="num ${+x.change < 0 ? "over" : "up"}">${+x.change < 0 ? "−" : "+"}${Math.abs(+x.change || 0)}%</span></p>`).join("")}</div>
-  <p>${esc(m.summary)}</p><p class="muted">${out(m.url, esc(m.source))}</p></section>`;
+  <div>${m.indexes.map(x => `<p><span class="muted">${YAHOO[x.name] ? out("https://finance.yahoo.com/quote/" + encodeURIComponent(YAHOO[x.name]) + "/", esc(x.name)) : esc(x.name)}</span><strong class="num">${esc(x.close)}</strong><span class="num ${+x.change < 0 ? "over" : "up"}">${+x.change < 0 ? "−" : "+"}${Math.abs(+x.change || 0)}%</span></p>`).join("")}</div>
+  <p>${esc(m.summary)}</p><p class="muted">${out(m.url, esc(m.source))}, ${out("https://finance.yahoo.com/markets/", "live prices on Yahoo Finance")}</p></section>`;
 
 // The market comes before the news, with the day's business stories under it.
 const BUSINESS = "Business & finance";
@@ -71,8 +72,24 @@ function calendarBody(foot) {
 const dayList = (list, d) => {
   const on = eventsOn(list, d);
   return on.length ? `<div class="evs">${on.map(e => `<button data-do="event" data-id="${esc(e.id)}" data-cal="${esc(e.calendar)}" style="--c:${esc(e.color)}">
-    <span class="${e.declined ? "no" : ""}">${esc(e.title)}</span><small>${eventTime(e, d)}${e.location ? `, ${esc(e.location)}` : ""}</small></button>`).join("")}</div>` : `<p class="muted">Nothing planned.</p>`;
+    <span class="${e.declined ? "no" : ""}">${esc(e.title)}</span><small>${eventTime(e, d)}${e.location ? `, ${esc(e.location)}` : ""}</small><i>${e.editable ? "Edit" : "Open"}</i></button>`).join("")}</div>` : `<p class="muted">Nothing planned.</p>`;
 };
+
+// What to ask before an event with guests is changed, or a repeating one is deleted.
+const removal = e => `${e.guests && e.host ? `<label class="check"><input name="tell" type="checkbox" checked> Email the ${e.guests === 1 ? "guest" : `${e.guests} guests`} about this</label>` : ""}
+  ${e.series && e.removable ? `<label class="f" id="which" hidden>Delete<select><option value="">Only this one</option><option value="all">Every one, past ones too</option></select></label>` : ""}`;
+function wireDelete(e) {
+  const d = $("#sheet"), b = $("#delevent", d);
+  b.onclick = () => {
+    if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Delete from Google too?"; const w = $("#which", d); if (w) w.hidden = false; return; }
+    const box = $("[name=tell]", d), all = $("#which select", d)?.value;
+    attempt(async () => {
+      b.disabled = true;
+      try { await saveEvent("DELETE", { id: e.id, calendar: e.calendar, etag: e.etag, ...(box ? { tell: box.checked } : {}), ...(all ? { series: e.series } : {}) }, e.title); } finally { b.disabled = false; }
+      d.close(); await show();
+    });
+  };
+}
 
 function eventSheet(e) {
   const locked = e && !e.editable, h = String(Math.min(new Date().getHours() + 1, 22)).padStart(2, "0"), f = (d, t) => `${d}T${t}`;
@@ -81,11 +98,13 @@ function eventSheet(e) {
   if (locked) {
     return openSheet(`<h2>${esc(e.title)}</h2><p>${longDay(e.start.slice(0, 10))}${lastDay(e) !== e.start.slice(0, 10) ? ` to ${longDay(lastDay(e))}` : ""}${e.allDay ? "" : `, ${clock(e.start)} to ${clock(e.end)}`}</p>
       ${e.location ? `<p>${esc(e.location)}</p>` : ""}${e.notes ? `<p class="notes">${esc(new DOMParser().parseFromString(e.notes.replace(/<br\s*\/?>|<\/p>/gi, "\n"), "text/html").body.textContent)}</p>` : ""}
-      <p class="muted">${esc(e.calendarName)}. ${e.guests ? "Other people are on this event, so change it in Google." : "This one can only be changed in Google."}</p>
-      <footer>${out(e.link, "Open in Google", "link")}<button type="button" class="pill solid" data-do="close">Close</button></footer>`);
+      <p class="muted">${esc(e.calendarName)}. ${e.guests ? "Someone else set this up, so only they can change it." : "This one can only be edited in Google."}${e.removable && !e.host ? " You can take it off your own calendar, and they may see that you declined." : ""}</p>
+      ${removal(e)}<footer>${e.removable ? `<button type="button" class="link" id="delevent">Delete</button>` : ""}${out(e.link, "Open in Google", "link")}<button type="button" class="pill solid" data-do="close">Close</button></footer>`);
+    if (e.removable) wireDelete(e);
+    return;
   }
   const cals = cal.data?.calendars || [];
-  const d = openSheet(`<form><h2>${e ? "Edit event" : "Add event"}</h2>${e?.repeats ? `<p class="muted">This event repeats. Changes here affect only this one.</p>` : ""}<div class="fields two">
+  const d = openSheet(`<form><h2>${e ? "Edit event" : "Add event"}</h2>${e?.repeats ? `<p class="muted">This event repeats. Changes you save here affect only this one.</p>` : ""}<div class="fields two">
     <label class="f wide">Name<input name="title" required maxlength="500" value="${esc(e?.title)}"></label>
     <label class="check wide"><input name="allDay" type="checkbox" ${e?.allDay ? "checked" : ""}> All day</label>
     <label class="f">Starts<input name="d1" type="date" required value="${start.slice(0, 10)}"></label><label class="f t">Time<input name="t1" type="time" required value="${start.slice(11)}"></label>
@@ -93,6 +112,7 @@ function eventSheet(e) {
     ${!e && cals.length > 1 ? `<label class="f wide">Calendar<select name="calendar">${cals.map(c => `<option value="${esc(c.id)}" ${c.primary ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : ""}
     <label class="f wide">Place<input name="location" value="${esc(e?.location)}"></label>
     <label class="f wide">Notes<textarea name="notes" rows="3">${esc(e?.notes)}</textarea></label></div>
+    ${e ? removal(e) : ""}
     <footer>${e ? `<button type="button" class="link" id="delevent">Delete</button>` : ""}<button type="button" class="pill" data-do="close">Cancel</button><button class="pill solid">${e ? "Save" : "Add"}</button></footer></form>`);
   const form = $("form", d), el = form.elements;
   const read = () => ({ title: el.title.value.trim(), location: el.location.value.trim(), notes: el.notes.value.trim(),
@@ -112,12 +132,10 @@ function eventSheet(e) {
     const now = read(), b = $("footer .solid", d);
     if (!e) { cal.day = el.d1.value; cal.month = cal.day.slice(0, 7); return send(b, "POST", { ...now, calendar: el.calendar?.value || cals.find(c => c.primary)?.id }); }
     const changed = Object.fromEntries(Object.entries(now).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k])));
-    return send(b, "PATCH", { ...changed, id: e.id, calendar: e.calendar, etag: e.etag });
+    if (!Object.keys(changed).length) return d.close();
+    return send(b, "PATCH", { ...changed, id: e.id, calendar: e.calendar, etag: e.etag, ...(el.tell ? { tell: el.tell.checked } : {}) });
   }); };
-  if (e) $("#delevent").onclick = ev => {
-    if (!ev.target.dataset.sure) { ev.target.dataset.sure = 1; ev.target.textContent = "Delete from Google too?"; return; }
-    attempt(() => send(ev.target, "DELETE", { id: e.id, calendar: e.calendar, etag: e.etag }));
-  };
+  if (e) wireDelete(e);
   if (!e) el.title.focus();
 }
 
@@ -126,14 +144,15 @@ const CAL_ACTIONS = {
   caltoday: () => { cal.day = localDay(); cal.month = cal.day.slice(0, 7); return calShow(); },
   calday: b => { cal.day = b.dataset.day; const moved = cal.day.slice(0, 7) !== cal.month; cal.month = cal.day.slice(0, 7); return calShow(!moved); },
   newevent: () => eventSheet(),
-  event: b => eventSheet((cal.data?.events || []).find(e => e.id === b.dataset.id && e.calendar === b.dataset.cal)),
+  event: b => eventSheet([...(cal.data?.events || []), ...(cal.near || [])].find(e => e.id === b.dataset.id && e.calendar === b.dataset.cal)),
 };
 
 // Today's events, for the Today page.
 function yourDay(events, leave, link, error) {
   const today = localDay(), on = eventsOn(events, today).filter(e => !e.declined);
+  cal.near = events;
   return `<header><h2>Your day</h2>${link}</header>${leave ? `<p>${esc(leave)}</p>` : ""}
-    ${on.length ? `<div class="list">${on.map(e => `<div><span>${esc(e.title)}${e.location ? `<small>${esc(e.location)}</small>` : ""}</span><span class="muted">${e.allDay || e.start.slice(0, 10) !== today ? "All day" : clock(e.start)}</span></div>`).join("")}</div>` : `<p class="muted">Nothing planned.</p>`}${error ? `<p class="muted">${esc(error)}</p>` : ""}`;
+    ${dayList(on, today)}${error ? `<p class="muted">${esc(error)}</p>` : ""}`;
 }
 
 // ---------- Fitness ----------
@@ -240,3 +259,22 @@ const FIT_ACTIONS = {
   fitmetric: b => { fit.metric = b.dataset.key; fitShow(); $(`[data-key="${fit.metric}"]`)?.focus({ preventScroll: true }); },
   fitspan: b => { fit.span = +b.dataset.n; $$(".spans button").forEach(x => x.setAttribute("aria-pressed", x === b)); drawTrend(); },
 };
+
+// ---------- Deleting a category ----------
+
+// send({ category_id, name, move_to }) does the deleting. An empty move_to leaves the charges without a category.
+function deleteCategorySheet(c, cats, send) {
+  const lines = cats.filter(x => x.parent_id === c.id), left = cats.filter(x => x.kind === "expense" && x.id !== c.id && x.parent_id !== c.id);
+  const choice = x => `<option value="${esc(x.id)}" ${x.id === c.parent_id ? "selected" : ""}>${esc(x.name)}</option>`;
+  const d = openSheet(`<form><h2>Delete ${esc(c.name)}?</h2>
+    <p>${lines.length ? `${lines.length === 1 ? "The subcategory" : `All ${lines.length} subcategories`} inside it will go too. ` : ""}Your charges are kept, from every month.</p>
+    <div class="fields"><label class="f">Move its charges to<select name="to"><option value="">Needs a category</option>
+      ${left.filter(x => !x.parent_id).map(g => choice(g) + (left.some(x => x.parent_id === g.id) ? `<optgroup label="Inside ${esc(g.name)}">${left.filter(x => x.parent_id === g.id).map(choice).join("")}</optgroup>` : "")).join("")}</select></label></div>
+    <footer><button type="button" class="pill" data-do="close">Cancel</button><button class="pill solid">Delete</button></footer></form>`);
+  $("form", d).onsubmit = ev => { ev.preventDefault(); attempt(async () => {
+    const b = $("footer .solid", d), to = ev.target.elements.to.value;
+    b.disabled = true;
+    try { await send({ category_id: c.id, name: c.name, move_to: left.find(x => String(x.id) === to)?.id ?? null }); } finally { b.disabled = false; }
+    d.close();
+  }); };
+}
