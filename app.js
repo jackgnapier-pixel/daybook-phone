@@ -401,12 +401,10 @@ function story(s, tag, cls = "") {
 function news() {
   const b = state.brief;
   if (!b) return `<div class="bar"><h1>Newspaper</h1></div><div class="card"><h2>No edition yet</h2><p class="muted">${esc(state.newsProblem || "If the newspaper is connected on your computer, it will show here. Otherwise connect it there, then scan the phone code again.")}</p></div>`;
-  const f = b.first || {}, business = (b.news || []).filter(s => s.section === BUSINESS), [lead, ...rest] = (b.news || []).filter(s => s.section !== BUSINESS), hours = b.weather_hourly?.hours || [];
+  const business = (b.news || []).filter(s => s.section === BUSINESS), [lead, ...rest] = (b.news || []).filter(s => s.section !== BUSINESS), hours = b.weather_hourly?.hours || [];
   const block = (title, html) => html ? `<section><h2>${esc(title)}</h2>${html}</section>` : "";
   return `<div class="card paper"><header class="mast"><h1>The Daybook</h1><p class="muted">${esc(b.updated_label || b.date_label)}</p></header>
     ${b.date !== localDay() ? `<p class="muted" style="margin-top:12px">Today's edition isn't in yet, so this is the latest one.</p>` : ""}
-    ${block("Your day", `<h3>${esc(f.title || "Nothing on your calendar today")}</h3>${f.time || f.place ? `<p>${esc([f.time, f.place].filter(Boolean).join(", "))}</p>` : ""}${f.leave ? `<p><strong>${esc(f.leave)}</strong></p>` : ""}${f.leave_note ? `<p>${esc(f.leave_note)}</p>` : ""}
-      ${(b.day || []).length ? `<dl style="margin-top:12px">${b.day.map(d => `<dt>${esc(d.when)}</dt><dd>${esc(d.what)}${d.where ? `<small>${esc(d.where)}</small>` : ""}</dd>`).join("")}</dl>` : ""}`)}
     ${block("Weather", (b.weather || []).map(w => `<h3>${esc(w.place)}: ${esc(w.now)}</h3><p>${esc(w.later)}</p><p class="muted">${esc(w.ahead)}</p>`).join("") +
       (hours.length ? hourCards(hours) : ""))}
     ${market(b.market)}
@@ -540,7 +538,7 @@ const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li"
   older: () => { state.month--; draw(); }, newer: () => { state.month++; draw(); } };
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]"), act = e.target.closest("[data-do]");
-  if (tab) { state.tab = tab.dataset.tab; draw(); scrollTo(0, 0); }
+  if (tab) { state.tab = tab.dataset.tab; draw(); scrollTo(0, 0); tab.blur(); }
   if (act) attempt(() => ACTIONS[act.dataset.do](act));
 });
 document.addEventListener("input", e => {
@@ -559,6 +557,15 @@ document.addEventListener("submit", e => {
   $("#newtodo").value = "";
   if (text) attempt(() => change({ op: "todo-add", text }));
 });
+
+// The tabs slide away while you read down the page, and come back as soon as you scroll up.
+let lastY = 0;
+addEventListener("scroll", () => {
+  const y = Math.min(scrollY, document.documentElement.scrollHeight - innerHeight); // ignore the bounce at the end
+  if (Math.abs(y - lastY) < 6 && y > 60) return;
+  $("#tabs").classList.toggle("away", y > 60 && y > lastY);
+  lastY = y;
+}, { passive: true });
 
 // Swipe down from the top of Today to refresh. Home screen apps don't get the browser's own version.
 const pull = { from: null, far: 0 };
