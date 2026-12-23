@@ -251,7 +251,7 @@ function toast(text) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.classList.remove("on"); el.hidePopover(); }, 4000);
 }
 
-const TABS = { today: "Today", money: "Money", news: "Newspaper" };
+const TABS = { today: "Today", money: "Budget", news: "Newspaper" };
 function draw() {
   $("#tabs").hidden = false;
   $("#tabs").innerHTML = Object.entries(TABS).map(([k, n]) => `<button data-tab="${k}" ${k === state.tab ? 'aria-current="page"' : ""}>${n}</button>`).join("");
