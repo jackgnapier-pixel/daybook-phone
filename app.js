@@ -10,7 +10,7 @@ const usd = (cents, exact) => (cents / 100).toLocaleString("en-US", { style: "cu
 const monthName = m => new Date(m + "-15T12:00").toLocaleDateString("en-US", { month: "long", year: "numeric" });
 const dayName = d => new Date(d + "T12:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
 const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
-const state = { tab: "today", data: null, brief: null, month: 0, query: "", problem: "", photos: {}, busy: false };
+const state = { tab: "today", data: null, brief: null, month: 0, query: "", problem: "", photos: {}, busy: false, copy: null, outbox: [] };
 
 // ---------- What is kept on this phone ----------
 
@@ -32,24 +32,123 @@ const store = (() => {
 
 class Problem extends Error { constructor(text, kind) { super(text); this.kind = kind; } }
 
-async function github(token, repo, path, ref) {
+async function github(token, repo, path, ref, body) {
   let r;
   try {
     r = await fetch(`https://api.github.com/repos/${repo}/contents/${path}${ref ? "?ref=" + ref : ""}`,
-      { cache: "no-store", headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github.raw+json" } });
+      { cache: "no-store", ...(body && { method: "PUT", body: JSON.stringify(body) }), headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github.raw+json" } });
   } catch { throw new Problem("No connection", "offline"); }
   if (r.status === 404) throw new Problem("Not found", "gone");
   if (r.status === 401) throw new Problem("GitHub no longer accepts this phone's key. Make a new one on your computer and scan again.", "key");
+  if (r.status === 409) throw new Problem("GitHub was busy. Trying again shortly.", "busy");
+  if (r.status === 422 && body) throw new Problem("Already there", "exists");
   if (!r.ok) throw new Problem(`GitHub had a problem (${r.status}). Try again in a few minutes.`, "other");
   return new Uint8Array(await r.arrayBuffer());
 }
 
 async function unlock(key, blob) {
-  if (new TextDecoder().decode(blob.slice(0, 3)) !== "DB1") throw new Problem("This copy was made by a newer Daybook. Close and reopen the app.", "other");
+  if (!["DB1", "DE1"].includes(new TextDecoder().decode(blob.slice(0, 3)))) throw new Problem("This copy was made by a newer Daybook. Close and reopen the app.", "other");
   let packed;
   try { packed = await crypto.subtle.decrypt({ name: "AES-GCM", iv: blob.slice(3, 15), additionalData: blob.slice(0, 3) }, key, blob.slice(15)); }
   catch { throw new Problem("This phone's code is out of date. Scan the new one from your computer.", "key"); }
   return new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+}
+
+async function lock(key, value) {
+  const kind = new TextEncoder().encode("DE1"), iv = crypto.getRandomValues(new Uint8Array(12));
+  const packed = await new Response(new Blob([JSON.stringify(value)]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: kind }, key, packed));
+  const out = new Uint8Array(15 + sealed.length);
+  out.set(kind); out.set(iv, 3); out.set(sealed, 15);
+  return out;
+}
+
+// ---------- Changes made here ----------
+// Each one waits in the outbox, goes to GitHub as an encrypted file, and leaves the outbox once a copy
+// from the computer says it was applied. Until then it is drawn on top of that copy.
+
+async function change(edit) {
+  const key = await store.get("key");
+  if (!key.usages.includes("encrypt")) { setup("Editing is new. Scan the code from your computer once more to turn it on."); return false; }
+  state.outbox.push({ id: crypto.randomUUID(), ...edit });
+  await saveOutbox(key);
+  rebuild(); draw();
+  sendOutbox().then(draw);
+  return true;
+}
+const saveOutbox = async key => store.set("outbox", await lock(key, state.outbox));
+
+let sending = Promise.resolve();
+const sendOutbox = () => sending = sending.then(sendWaiting, sendWaiting);
+async function sendWaiting() {
+  const [key, token] = await Promise.all(["key", "token"].map(store.get));
+  if (!key?.usages.includes("encrypt")) return;
+  // The file name is fixed before the first try, so a retry can never make a second file.
+  const fresh = state.outbox.filter(e => !e.file);
+  if (fresh.length) {
+    const file = `${String(Date.now()).padStart(14, "0")}-${fresh[0].id}`;
+    fresh.forEach(e => { e.file = file; });
+    await saveOutbox(key);
+  }
+  for (const file of new Set(state.outbox.filter(e => !e.sent).map(e => e.file))) {
+    const batch = state.outbox.filter(e => e.file === file);
+    const bytes = await lock(key, batch.map(({ file, sent, ...e }) => e));
+    const body = { message: "Update", content: btoa(String.fromCharCode(...bytes)) };
+    for (let tries = 1; ; tries++) {
+      try { await github(token, DATA, `edits/${file}.bin`, "", body); break; }
+      catch (e) {
+        if (e.kind === "exists") break;
+        if (e.kind !== "busy" || tries === 4) return;
+        await new Promise(r => setTimeout(r, 700 * tries));
+      }
+    }
+    batch.forEach(e => { e.sent = true; });
+    await saveOutbox(key);
+  }
+}
+
+const NONE = { spent: 0, income: 0, net: 0, uncategorised: 0, ahead: [], current: false };
+function rebuild() {
+  const data = structuredClone(state.copy), cats = Object.fromEntries(data.categories.map(c => [c.id, c]));
+  const month = name => {
+    let m = data.months.find(m => m.month === name);
+    if (!m) { // a new month the computer hasn't summed up yet
+      m = { ...NONE, month: name, groups: data.months.at(-1).groups.map(g => ({ ...g, spent: 0 })) };
+      data.months.push(m); data.months.sort((a, b) => a.month < b.month ? -1 : 1);
+    }
+    return m;
+  };
+  const tally = (t, sign) => {
+    const m = month(t.date.slice(0, 7)), c = cats[t.category_id], amount = t.amount * sign;
+    if (c?.kind === "income") m.income += amount;
+    else if (c?.kind === "expense" || (!c && t.amount < 0)) {
+      m.spent -= amount;
+      const g = c && m.groups.find(g => g.id === (c.parent_id || c.id));
+      if (g) g.spent -= amount; else m.uncategorised -= amount;
+    }
+    m.net = m.income - m.spent;
+  };
+  month(localDay().slice(0, 7));
+  const applied = new Set(data.applied || []);
+  for (const e of state.outbox) {
+    if (applied.has(e.id)) continue;
+    if (e.op === "limit") { data.months.forEach(m => m.groups.forEach(g => { if (g.id === e.category_id) g.limit = e.cents; })); continue; }
+    if (e.op === "add") {
+      const t = { id: e.id, date: e.date, description: e.description, amount: e.amount, account: "Added on phone", category_id: e.category_id };
+      data.transactions.push(t); tally(t, 1); continue;
+    }
+    const at = data.transactions.findIndex(t => t.id === e.transaction);
+    if (at < 0) continue;
+    const t = data.transactions[at];
+    tally(t, -1);
+    if (e.op === "delete") data.transactions.splice(at, 1);
+    else { t.category_id = e.category_id; tally(t, 1); }
+  }
+  data.transactions.sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
+  const was = state.data?.months[state.month]?.month;
+  state.data = data;
+  const at = data.months.findIndex(m => m.month === was);
+  state.month = at < 0 ? latest(data) : at;
 }
 
 function readCode(text) {
@@ -63,16 +162,20 @@ async function connect(text) {
   const code = readCode(text);
   if (!code) throw new Problem("That isn't a Daybook code. Copy the whole thing from Phone in Daybook on your computer.");
   // Not extractable: the browser will use this key but never hand it back out.
-  const key = await crypto.subtle.importKey("raw", code.key, "AES-GCM", false, ["decrypt"]);
+  const key = await crypto.subtle.importKey("raw", code.key, "AES-GCM", false, ["encrypt", "decrypt"]);
   let blob;
   try { blob = await github(code.token, DATA, "daybook.bin"); }
   catch (e) { throw e.kind === "gone" ? new Problem("The copy isn't there yet. On your computer, open Phone and choose Send now.") : e; }
   const data = await unlock(key, blob);
+  // Changes that never reached the computer survive a new code. Sending one twice does no harm.
+  const applied = new Set(data.applied || []);
+  state.outbox = state.outbox.filter(e => !applied.has(e.id)).map(({ file, sent, ...e }) => e);
   await store.clear();
+  await saveOutbox(key);
   await Promise.all([store.set("key", key), store.set("token", code.token), store.set("news", code.news), store.set("blob", blob)]);
   navigator.storage?.persist?.();
-  Object.assign(state, { data, brief: null, tab: "today", problem: "", month: latest(data) });
-  draw(); refresh();
+  Object.assign(state, { copy: data, data: null, brief: null, tab: "today", problem: "" });
+  rebuild(); draw(); refresh();
 }
 const latest = data => data.months.length - 1;
 
@@ -84,19 +187,20 @@ async function refresh(byHand) {
   try {
     if (!key) return;
     let changed = false, problem = "";
+    await sendOutbox();
     try {
       const blob = await github(token, DATA, "daybook.bin"), data = await unlock(key, blob);
-      if (data.made !== state.data?.made) {
-        const month = state.data?.months[state.month]?.month;
-        state.data = data; changed = true;
-        const at = data.months.findIndex(m => m.month === month);
-        state.month = at < 0 ? latest(data) : at;
+      if (data.made !== state.copy?.made) {
+        state.copy = data; changed = true;
         await store.set("blob", blob);
+        const applied = new Set(data.applied || []), left = state.outbox.filter(e => !applied.has(e.id));
+        if (left.length < state.outbox.length) { state.outbox = left; await saveOutbox(key); }
+        rebuild();
       }
     } catch (e) {
       if (e.kind === "gone") { // turned off on the computer, so nothing should stay here
         await store.clear();
-        Object.assign(state, { data: null, brief: null, photos: {} });
+        Object.assign(state, { data: null, copy: null, outbox: [], brief: null, photos: {} });
         return setup("Phone access was turned off on your computer, so the copy on this phone was erased.");
       }
       if (!(e instanceof Problem)) throw e;
@@ -108,7 +212,9 @@ async function refresh(byHand) {
         if (raw !== await store.get("brief")) { await store.set("brief", raw); await store.del("photos"); state.photos = {}; state.brief = JSON.parse(raw); changed = true; }
       } catch (e) { state.newsProblem = e.kind === "offline" ? "" : "The newest edition couldn't be downloaded."; }
     }
-    if (changed || problem !== state.problem) { state.problem = problem; draw(); }
+    changed ||= problem !== state.problem;
+    state.problem = problem;
+    if (changed && !$("#sheet").open) draw();
     if (byHand) toast(problem || "Up to date");
     if (state.brief) await photos(news);
   } catch { toast("Something went wrong. Close and reopen Daybook."); }
@@ -134,22 +240,29 @@ const showPhotos = () => $$("img[data-photo]").forEach(i => { if (state.photos[i
 
 let toastTimer;
 function toast(text) {
-  const el = $("#toast"); el.textContent = text; el.classList.add("on");
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("on"), 4000);
+  const el = $("#toast"); el.textContent = text;
+  if (el.matches(":popover-open")) el.hidePopover(); // shown again so it sits above an open form
+  el.showPopover(); el.classList.add("on");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.classList.remove("on"); el.hidePopover(); }, 4000);
 }
 
 const TABS = { today: "Today", money: "Money", news: "Newspaper" };
 function draw() {
   $("#tabs").hidden = false;
   $("#tabs").innerHTML = Object.entries(TABS).map(([k, n]) => `<button data-tab="${k}" ${k === state.tab ? 'aria-current="page"' : ""}>${n}</button>`).join("");
+  const open = $$("details[open][data-g]").map(d => d.dataset.g), y = scrollY;
   $("#page").innerHTML = { today, money, news }[state.tab]();
+  $$("details[data-g]").forEach(d => { d.open = open.includes(d.dataset.g); });
+  scrollTo(0, y);
   showPhotos();
 }
 
 function status() {
+  const unsent = state.outbox.filter(e => !e.sent).length, sent = state.outbox.length - unsent;
+  const pending = unsent ? `${plural(unsent, "change")} will send when you're online. ` : sent ? `${plural(sent, "change")} waiting for Daybook to open on your computer. ` : "";
   const made = new Date(state.data.made), today = made.toDateString() === new Date().toDateString();
   const when = made.toLocaleString("en-US", { ...(!today && { month: "short", day: "numeric" }), hour: "numeric", minute: "2-digit" });
-  return `<p class="state">${state.problem ? esc(state.problem) + ". " : ""}Sent from your computer ${today ? "today at " : ""}${when} <button data-do="refresh">Refresh</button></p>`;
+  return `<p class="state">${state.problem ? esc(state.problem.replace(/\.$/, "")) + ". " : ""}${pending}Sent from your computer ${today ? "today at " : ""}${when} <button data-do="refresh">Refresh</button></p>`;
 }
 const limitsLeft = m => m.groups.filter(g => g.limit).reduce((s, g) => s + g.limit - g.spent, 0);
 const daysLeft = m => { const [y, mo] = m.month.split("-").map(Number); return new Date(y, mo, 0).getDate() - +localDay().slice(8); };
@@ -158,7 +271,7 @@ function today() {
   const m = state.data.months[latest(state.data)], b = state.brief, now = localDay().slice(0, 7) === m.month;
   const limited = m.groups.some(g => g.limit), left = limitsLeft(m);
   const fresh = b && b.date === localDay(), f = b?.first || {}, w = b?.weather?.[0], top = b?.news?.[0];
-  return `<div class="head"><h1>${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</h1></div>${status()}
+  return `<div class="head"><h1>${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</h1><button class="pill solid" data-do="add">Add</button></div>${status()}
     <div class="card"><p class="muted">${limited ? (left >= 0 ? "Left across your limits" : "Over your limits") : "Spent in " + monthName(m.month)}</p>
       <p class="big ${limited && left < 0 ? "over" : ""}">${usd(limited ? Math.abs(left) : m.spent)}</p>
       ${limited ? `<p>${usd(m.spent)} spent in ${monthName(m.month)}${now ? `, ${plural(daysLeft(m), "day")} to go` : ""}</p>` : ""}</div>
@@ -175,21 +288,21 @@ function money() {
   const txs = state.data.transactions.filter(t => t.date.startsWith(m.month));
   const group = t => { const c = cats[t.category_id]; return c ? c.parent_id || c.id : null; };
   const label = t => cats[t.category_id]?.name || "Needs a category";
-  const tx = t => `<div class="line"><span>${esc(t.description)}<small>${dayName(t.date)}, ${esc(label(t))}</small></span><span class="num">${t.amount > 0 ? "+" : ""}${usd(Math.abs(t.amount), true)}</span></div>`;
-  const groups = m.groups.filter(g => g.spent || g.limit).sort((a, b) => b.spent - a.spent).map(g => {
+  const tx = t => `<button class="line tx" data-do="edit" data-id="${t.id}"><span>${esc(t.description)}<small>${dayName(t.date)}, ${esc(label(t))}</small></span><span class="num">${t.amount > 0 ? "+" : ""}${usd(Math.abs(t.amount), true)}</span></button>`;
+  const groups = [...m.groups].sort((a, b) => b.spent - a.spent).map(g => {
     const hot = g.limit && g.spent > g.limit, mine = txs.filter(t => group(t) === g.id);
-    return `<details><summary><span class="line"><span class="name">${esc(g.name)}</span><span class="num">${usd(g.spent)}${g.limit ? `<span class="muted"> of ${usd(g.limit)}</span>` : ""}</span></span>
+    return `<details data-g="${g.id}"><summary><span class="line"><span class="name">${esc(g.name)}</span><span class="num">${usd(g.spent)}${g.limit ? `<span class="muted"> of ${usd(g.limit)}</span>` : ""}</span></span>
       ${g.limit ? `<span class="meter ${hot ? "hot" : ""}"><i style="width:${Math.max(0, Math.min(100, g.spent / g.limit * 100))}%"></i></span>` : ""}</summary>
-      <div class="inside">${mine.length ? mine.map(tx).join("") : `<p class="muted">Nothing this month.</p>`}</div></details>`;
+      <div class="inside">${mine.length ? mine.map(tx).join("") : `<p class="muted">Nothing this month.</p>`}<button class="pill" data-do="limit" data-id="${g.id}">${g.limit ? "Change limit" : "Set a limit"}</button></div></details>`;
   }).join("");
   const q = state.query.toLowerCase();
-  return `<div class="head"><h1>${monthName(m.month)}</h1><button class="pill" data-do="older" aria-label="Earlier month" ${state.month ? "" : "disabled"}>‹</button>
-      <button class="pill" data-do="newer" aria-label="Later month" ${state.month < latest(state.data) ? "" : "disabled"}>›</button></div>${status()}
+  return `<div class="head month"><h1>${monthName(m.month)}</h1><button class="pill" data-do="older" aria-label="Earlier month" ${state.month ? "" : "disabled"}>‹</button>
+      <button class="pill" data-do="newer" aria-label="Later month" ${state.month < latest(state.data) ? "" : "disabled"}>›</button><button class="pill solid" data-do="add">Add</button></div>${status()}
     <div class="card"><p class="muted">Spent</p><p class="big">${usd(m.spent)}</p>
       <p>${limited ? (left >= 0 ? `${usd(left)} left across your limits` : `<span class="over">${usd(-left)} over your limits</span>`) : ""}</p></div>
     <div class="two"><div class="card"><span class="muted">Income</span><strong>${usd(m.income)}</strong></div><div class="card"><span class="muted">Net</span><strong class="${m.net < 0 ? "over" : ""}">${usd(m.net)}</strong></div></div>
     <div class="card"><h2>Where it went</h2><div class="rows">${groups || `<p class="muted">Nothing added for this month.</p>`}
-      ${m.uncategorised ? `<details><summary><span class="line"><span class="name">Needs a category</span><span class="num">${usd(m.uncategorised)}</span></span></summary><div class="inside">${txs.filter(t => t.category_id === null).map(tx).join("")}</div></details>` : ""}</div></div>
+      ${m.uncategorised ? `<details data-g="none"><summary><span class="line"><span class="name">Needs a category</span><span class="num">${usd(m.uncategorised)}</span></span></summary><div class="inside">${txs.filter(t => t.category_id === null).map(tx).join("")}</div></details>` : ""}</div></div>
     <div class="card"><h2>All charges</h2><input id="q" type="search" placeholder="Search this month" aria-label="Search this month's charges" value="${esc(state.query)}">
       <div class="rows" id="txs" style="margin-top:14px">${txs.map(t => `<div data-name="${esc(t.description.toLowerCase())}" ${t.description.toLowerCase().includes(q) ? "" : "hidden"}>${tx(t)}</div>`).join("")}</div></div>`;
 }
@@ -217,6 +330,60 @@ function news() {
     ${block("Your teams", (b.sports?.teams || []).map(s => story(s, s.team)).join(""))}
     ${block("Around the leagues", (b.sports?.leagues || []).map(s => story(s, s.league)).join(""))}
     ${block("Overnight mail", (b.mail || []).length ? `<dl>${b.mail.map(m => `<dt>${esc(m.from)}</dt><dd>${esc(m.what)}</dd>`).join("")}</dl>` : "<p>Nothing new overnight.</p>")}</div>`;
+}
+
+// ---------- Editing ----------
+
+const toCents = text => {
+  const t = String(text).replace(/[$,\s]/g, "");
+  return /^\d*\.?\d{0,2}$/.test(t) && /\d/.test(t) ? Math.round(parseFloat(t) * 100) : null;
+};
+function options(selected, none) {
+  const all = state.data.categories, opt = (c, name) => `<option value="${c.id}" ${c.id === selected ? "selected" : ""}>${esc(name)}</option>`;
+  return `<option value="">${none}</option>` + all.filter(c => !c.parent_id).map(g => {
+    const subs = all.filter(c => c.parent_id === g.id);
+    return subs.length ? `<optgroup label="${esc(g.name)}">${subs.map(s => opt(s, s.name)).join("")}${opt(g, g.name + " (general)")}</optgroup>` : opt(g, g.name);
+  }).join("");
+}
+function sheet(title, fields, save, onsave) {
+  const d = $("#sheet");
+  d.innerHTML = `<form><h2>${esc(title)}</h2>${fields}<div class="ends"><button type="button" class="pill" data-do="close">Cancel</button><button class="pill solid">${save}</button></div></form>`;
+  if (!d.open) d.showModal();
+  $("form", d).onsubmit = e => { e.preventDefault(); attempt(async () => { const edit = onsave(e.target.elements); d.close(); if (edit && await change(edit)) toast("Saved"); }); };
+  return d;
+}
+function add() {
+  sheet("Add a charge", `<label>Amount<input name="amount" class="huge" inputmode="decimal" placeholder="0.00" autocomplete="off" required></label>
+    <label>Name<input name="name" maxlength="300" autocomplete="off" required></label>
+    <label>Category<select name="cat">${options(null, "Let Daybook choose")}</select></label>
+    <div class="two"><label>Type<select name="sign"><option value="-1">Spent</option><option value="1">Received</option></select></label>
+    <label>Date<input name="date" type="date" value="${localDay()}" max="${localDay()}" required></label></div>`, "Add", f => {
+    const amount = toCents(f.amount.value), description = f.name.value.trim();
+    if (!amount) throw new Problem("Type the amount as a number, like 12.50.");
+    if (!description) throw new Problem("Give it a name.");
+    return { op: "add", date: f.date.value, description, amount: amount * +f.sign.value, category_id: +f.cat.value || null };
+  });
+  $("#sheet [name=amount]").focus();
+}
+function edit(b) {
+  const t = state.data.transactions.find(t => String(t.id) === b.dataset.id);
+  const which = { transaction: t.id, date: t.date, amount: t.amount, description: t.description };
+  const d = sheet(t.description, `<p class="big">${t.amount > 0 ? "+" : ""}${usd(Math.abs(t.amount), true)}</p><p class="muted">${dayName(t.date)}, ${esc(t.account)}</p>
+    <label>Category<select name="cat">${options(t.category_id, "Needs a category")}</select></label><button type="button" class="quiet over">Delete this charge</button>`, "Save",
+    f => { const cat = +f.cat.value || null; return cat === t.category_id ? null : { op: "category", ...which, category_id: cat }; });
+  $(".quiet", d).onclick = e => attempt(async () => {
+    if (!e.target.dataset.sure) { e.target.dataset.sure = "1"; e.target.textContent = "Tap again to delete"; return; }
+    d.close(); if (await change({ op: "delete", ...which })) toast("Deleted");
+  });
+}
+function limit(b) {
+  const g = state.data.months[state.month].groups.find(g => g.id === +b.dataset.id);
+  sheet(`${g.name} limit`, `<label>Each month<input name="amount" class="huge" inputmode="decimal" placeholder="None" autocomplete="off" value="${g.limit ? g.limit / 100 : ""}"></label>
+    <p class="muted">${g.average ? `You usually spend ${usd(g.average)} a month. ` : ""}Leave it empty for no limit.</p>`, "Save", f => {
+    const text = f.amount.value.trim(), cents = text ? toCents(text) : null;
+    if (text && !cents) throw new Problem("Type the limit as a number, like 400.");
+    return cents === (g.limit || null) ? null : { op: "limit", category_id: g.id, cents };
+  });
 }
 
 // ---------- Connecting ----------
@@ -259,12 +426,12 @@ async function scan() {
 // ---------- Wiring ----------
 
 const attempt = async fn => { try { return await fn(); } catch (e) { toast(e instanceof Problem ? e.message : "Something went wrong. Try again."); } };
-const ACTIONS = { scan, paste: () => connect($("#code").value), refresh: () => refresh(true),
+const ACTIONS = { scan, add, edit, limit, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
   older: () => { state.month--; draw(); }, newer: () => { state.month++; draw(); } };
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]"), act = e.target.closest("[data-do]");
   if (tab) { state.tab = tab.dataset.tab; draw(); scrollTo(0, 0); }
-  if (act) attempt(ACTIONS[act.dataset.do]);
+  if (act) attempt(() => ACTIONS[act.dataset.do](act));
 });
 document.addEventListener("input", e => {
   if (e.target.id !== "q") return;
@@ -272,14 +439,15 @@ document.addEventListener("input", e => {
   $$("#txs > div").forEach(d => { d.hidden = !d.dataset.name.includes(state.query.toLowerCase()); });
 });
 document.addEventListener("visibilitychange", () => { if (!document.hidden && state.data && Date.now() - (state.checked || 0) > 30e3) refresh(); });
+$("#sheet").addEventListener("close", () => { if (state.data) draw(); }); // anything that arrived meanwhile
 addEventListener("online", () => { if (state.data) refresh(); });
 
 (async () => {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
-  const [key, blob, brief] = await Promise.all(["key", "blob", "brief"].map(store.get));
+  const [key, blob, brief, outbox] = await Promise.all(["key", "blob", "brief", "outbox"].map(store.get));
   if (!key) return setup();
-  try { state.data = await unlock(key, blob); } catch { return setup("The copy on this phone couldn't be opened. Connect again to get a new one."); }
-  state.month = latest(state.data);
+  try { if (outbox) state.outbox = await unlock(key, outbox); state.copy = await unlock(key, blob); } catch { return setup("The copy on this phone couldn't be opened. Connect again to get a new one."); }
+  rebuild();
   if (brief) state.brief = JSON.parse(brief);
   draw();
   refresh();
