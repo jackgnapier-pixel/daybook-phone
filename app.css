@@ -60,3 +60,4 @@ dialog form { display: grid; gap: 14px; } dialog h2 { font-size: 21px; overflow-
 .hint { margin-top: 5px; } .sub + .sub, .sub + .ends { border-top: 1px solid var(--line); padding-top: 9px; } .sub .tx small { font-size: 13.5px; } .inside .ends { margin-top: 0; } .inside .ends .pill { padding: 8px; font-size: 15px; }
 .front .story { margin: 0; } .front .story h3 { font-size: 22px; }
 .fields { display: grid; gap: 14px; margin-top: 4px; } dialog footer { display: flex; gap: 10px; justify-content: flex-end; align-items: center; margin-top: 8px; } dialog > p { margin-top: 10px; } dialog > footer { margin-top: 18px; }
+.find { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; } .find > * { width: 100%; }

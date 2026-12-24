@@ -38,3 +38,5 @@ dialog .fields.two { grid-template-columns: 1fr 1fr; } .fields .wide { grid-colu
 .bars { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); } .bars > div { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 176px; } .bars i { width: min(24px, 60%); border-radius: 4px 4px 0 0; background: var(--mark); } .bars span { font-size: 13.5px; font-weight: 500; margin-bottom: 4px; } .bars small { display: block; width: 100%; text-align: center; border-top: 1px solid var(--line); padding-top: 6px; color: var(--muted); font-size: 13px; white-space: nowrap; }
 .list .num { text-align: right; white-space: nowrap; }
 @media (max-width: 860px) { .call, .pair { grid-template-columns: minmax(0, 1fr); gap: 16px; } .pair { gap: 10px; } .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.total { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; margin: 14px 0; padding: 12px 16px; border-radius: 12px; background: var(--soft); } .total strong { font-size: 20px; font-weight: 600; }
+.between { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }

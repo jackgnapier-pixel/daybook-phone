@@ -278,3 +278,28 @@ function deleteCategorySheet(c, cats, send) {
     d.close();
   }); };
 }
+
+// ---------- Budget ----------
+
+const highFirst = list => [...list].sort((a, b) => b.spent - a.spent);
+
+// One switch for both places that offer it, so the two always agree.
+const rentButton = (m, off) => m.rent || m.trend.some(t => t.rent) ? `<button class="link" data-do="rent">${off ? "Include rent" : "Exclude rent"}</button>` : "";
+const withoutRent = (m, off) => off ? { ...m, spent: m.spent - (m.rent || 0), compare: m.compare == null ? m.compare : m.compare - (m.compare_rent || 0),
+  trend: m.trend.map(t => ({ ...t, spent: t.spent - (t.rent || 0) })) } : m;
+
+// Searching and filtering a month's transactions. The filter is "", "review", or a category's number.
+const picked = (t, cats, filter, query) => (!filter || (filter === "review" ? t.category_id === null
+    : String(t.category_id) === filter || String(cats.find(c => c.id === t.category_id)?.parent_id) === filter))
+  && t.description.toLowerCase().includes(query.trim().toLowerCase());
+const filterOptions = (cats, filter, review) => {
+  const one = c => `<option value="${esc(c.id)}" ${filter === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`;
+  return `<option value="">All categories</option>${review || filter === "review" ? `<option value="review" ${filter === "review" ? "selected" : ""}>Needs a category (${review})</option>` : ""}` +
+    cats.filter(c => !c.parent_id).map(g => { const subs = cats.filter(c => c.parent_id === g.id); return one(g) + (subs.length ? `<optgroup label="Inside ${esc(g.name)}">${subs.map(one).join("")}</optgroup>` : ""); }).join("");
+};
+function totalLine(rows, filter, query) {
+  if (!filter && !query.trim()) return "";
+  const sum = rows.reduce((s, t) => s + t.amount, 0), money = n => (Math.abs(n) / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+  const back = rows.filter(t => t.amount > 0).reduce((s, t) => s + t.amount, 0), mixed = back && rows.some(t => t.amount < 0);
+  return `<p class="total" role="status"><span>${plural(rows.length, "transaction")}${mixed ? `, after ${money(back)} coming in` : ""}</span><strong class="num">${sum > 0 ? "+" : ""}${money(sum)}</strong></p>`;
+}

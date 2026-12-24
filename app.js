@@ -9,7 +9,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const usd = (cents, exact) => (cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: exact ? 2 : 0, maximumFractionDigits: exact ? 2 : 0 });
 const monthName = m => new Date(m + "-15T12:00").toLocaleDateString("en-US", { month: "long", year: "numeric" });
 const dayName = d => new Date(d + "T12:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
-const state = { tab: "today", data: null, brief: null, month: 0, query: "", problem: "", photos: {}, busy: false, copy: null, outbox: [] };
+const state = { tab: "today", data: null, brief: null, month: 0, query: "", filter: "", noRent: localStorage.getItem("noRent") === "1", problem: "", photos: {}, busy: false, copy: null, outbox: [] };
 
 // ---------- What is kept on this phone ----------
 
@@ -106,7 +106,8 @@ async function sendWaiting() {
   }
 }
 
-const NONE = { spent: 0, income: 0, net: 0, uncategorised: 0, ahead: [], recurring: [], trend: [], current: false };
+const NONE = { rent: 0, spent: 0, income: 0, net: 0, uncategorised: 0, ahead: [], recurring: [], trend: [], current: false };
+const isRent = c => c?.kind === "expense" && c.name.trim().toLowerCase() === "rent";
 function rebuild() {
   const data = structuredClone(state.copy), cats = Object.fromEntries(data.categories.map(c => [c.id, c]));
   const month = name => {
@@ -122,6 +123,7 @@ function rebuild() {
     if (c?.kind === "income") m.income += amount;
     else if (c?.kind === "expense" || (!c && t.amount < 0)) {
       m.spent -= amount;
+      if (isRent(c)) m.rent -= amount;
       const g = c && m.groups.find(g => g.id === (c.parent_id || c.id));
       if (!g) m.uncategorised -= amount;
       else {
@@ -162,6 +164,8 @@ function rebuild() {
         if (!g) continue;
         const moved = was.parent_id ? g.subs.find(s => s.id === was.id)?.spent || 0 : g.spent;
         if (was.parent_id) { g.subs = g.subs.filter(s => s.id !== was.id); g.spent -= moved; } else m.groups = m.groups.filter(x => x !== g);
+        if (isRent(was)) m.rent -= moved;
+        if (isRent(to)) m.rent += moved;
         m.ahead = m.ahead.filter(a => !gone.has(a.id));
         const into = to && m.groups.find(g => g.id === (to.parent_id || to.id));
         if (!into) { m.uncategorised += moved; continue; }
@@ -306,6 +310,7 @@ function draw() {
   const open = $$("details[open][data-g]").map(d => d.dataset.g), y = scrollY;
   $("#page").innerHTML = { today, calendar, money, news, fitness }[state.tab]();
   if (state.tab === "fitness") drawTrend();
+  if (state.tab === "money") pickTxs();
   $$("details[data-g]").forEach(d => { d.open = open.includes(d.dataset.g); });
   if (typing && $("#newtodo")) $("#newtodo").value = typing;
   if (focused) $("#newtodo")?.focus();
@@ -367,18 +372,19 @@ function money() {
   const label = t => cats[t.category_id]?.name || "Needs a category";
   const tx = t => `<button class="line tx" data-do="edit" data-id="${t.id}"><span>${esc(t.description)}<small>${dayName(t.date)}, ${esc(label(t))}</small></span><span class="num">${t.amount > 0 ? "+" : ""}${usd(Math.abs(t.amount), true)}</span></button>`;
   const charges = id => { const mine = txs.filter(t => t.category_id === id && (id !== null || t.amount < 0)); return mine.length ? mine.map(tx).join("") : `<p class="muted">Nothing this month.</p>`; };
-  const groups = m.groups.map(g => {
+  const rent = rentButton(m, state.noRent), off = rent && state.noRent, shown = withoutRent(m, off);
+  const groups = highFirst(m.groups).map(g => {
     const hot = g.limit && g.spent > g.limit;
     const hint = g.limit ? (hot ? `<span class="over">${usd(g.spent - g.limit)} over your limit</span>` : `${usd(g.limit - g.spent)} left`) : g.average ? `Usually ${usd(g.average)} a month` : "";
     return `<details data-g="${g.id}"><summary><span class="line"><span class="name">${esc(g.name)}</span><span class="num">${usd(g.spent)}${g.limit ? `<span class="muted"> of ${usd(g.limit)}</span>` : ""}</span></span>
       ${g.limit ? `<span class="meter ${hot ? "hot" : ""}"><i style="width:${Math.max(0, Math.min(100, g.spent / g.limit * 100))}%"></i></span>` : ""}${hint ? `<small class="hint">${hint}</small>` : ""}</summary>
-      <div class="inside">${g.subs.length ? g.subs.map(s => `<details class="sub" data-g="s${s.id}"><summary><span class="line"><span class="name">${esc(s.name)}</span><span class="num">${usd(s.spent, true)}</span></span></summary><div class="inside">${charges(s.id)}${s.id === g.id ? "" : `<button class="link" data-do="delcat" data-id="${s.id}">Delete ${esc(s.name)}</button>`}</div></details>`).join("") : charges(g.id)}
+      <div class="inside">${g.subs.length ? highFirst(g.subs).map(s => `<details class="sub" data-g="s${s.id}"><summary><span class="line"><span class="name">${esc(s.name)}</span><span class="num">${usd(s.spent, true)}</span></span></summary><div class="inside">${charges(s.id)}${s.id === g.id ? "" : `<button class="link" data-do="delcat" data-id="${s.id}">Delete ${esc(s.name)}</button>`}</div></details>`).join("") : charges(g.id)}
         <div class="ends"><button class="pill" data-do="limit" data-id="${g.id}">${g.limit ? "Change limit" : "Set a limit"}</button><button class="pill" data-do="category" data-id="${g.id}">Add subcategory</button></div><button class="link" data-do="delcat" data-id="${g.id}">Delete category</button></div></details>`;
   }).join("");
-  const q = state.query.toLowerCase(), tall = Math.max(1, ...m.trend.map(t => t.spent));
+  const q = state.query.toLowerCase(), tall = Math.max(1, ...shown.trend.map(t => t.spent));
   return `<div class="bar"><h1>${monthName(m.month)}</h1><button class="pill" data-do="older" aria-label="Previous month" ${state.month ? "" : "disabled"}>‹</button>
       <button class="pill" data-do="newer" aria-label="Next month" ${state.month < latest(state.data) ? "" : "disabled"}>›</button><button class="pill solid" data-do="add" aria-label="Add by hand">Add</button></div>${status()}
-    <div class="card"><p class="muted">Spent</p><p class="big">${usd(m.spent)}</p>
+    <div class="card"><p class="muted between"><span>Spent${off ? ", without rent" : ""}</span>${rent}</p><p class="big">${usd(shown.spent)}</p>
       <p>${limited ? `${left >= 0 ? `${usd(left)} left across your limits` : `<span class="over">${usd(-left)} over your limits</span>`}${m.month === localDay().slice(0, 7) ? `, ${plural(daysLeft(m), "day")} to go` : ""}` : ""}</p></div>
     <div class="two"><div class="card"><span class="muted">Income</span><strong>${usd(m.income)}</strong></div><div class="card"><span class="muted">Net</span><strong class="${m.net < 0 ? "over" : ""}">${usd(m.net)}</strong></div></div>
     <div class="card"><header><h2>Where it went</h2><button class="link" data-do="category">Add category</button></header><div class="rows">${groups}
@@ -386,9 +392,10 @@ function money() {
     ${m.ahead.length ? `<div class="card"><header><h2>Running higher than usual</h2></header><div class="list">${m.ahead.map(a => `<div><span>${esc(a.name)}<small>${usd(a.now)}, usually ${usd(a.usual)}${m.current ? " by now" : ""}</small></span><span class="num">+${usd(a.extra)}</span></div>`).join("")}</div></div>` : ""}
     ${m.recurring.length ? `<div class="card"><header><h2>Repeat charges</h2><span class="muted">${usd(m.recurring.reduce((s, r) => s + r.amount, 0))} a month</span></header>
       <div class="list">${m.recurring.map(r => `<div><span>${esc(r.name)}<small>${usd(r.yearly)} a year</small></span><span class="num">${usd(r.amount, true)}</span></div>`).join("")}</div></div>` : ""}
-    ${m.trend.filter(t => t.has_data).length > 1 ? `<div class="card"><header><h2>Spending by month</h2></header><div class="bars">${m.trend.map(t => `<div><span class="num">${t.has_data ? usd(t.spent) : ""}</span><i class="${t.month === m.month ? "" : "soft"}" style="height:${Math.max(0, t.spent) / tall * 120}px"></i><small>${new Date(t.month + "-15T12:00").toLocaleDateString("en-US", { month: "short" })}</small></div>`).join("")}</div></div>` : ""}
-    <div class="card"><header><h2>Transactions</h2></header><input id="q" type="search" placeholder="Search" aria-label="Search this month's charges" value="${esc(state.query)}">
-      <div class="rows" id="txs" style="margin-top:14px">${txs.map(t => `<div data-name="${esc(t.description.toLowerCase())}" ${t.description.toLowerCase().includes(q) ? "" : "hidden"}>${tx(t)}</div>`).join("")}</div></div>`;
+    ${m.trend.filter(t => t.has_data).length > 1 ? `<div class="card"><header><h2>Spending by month${off ? ", without rent" : ""}</h2>${rent}</header><div class="bars">${shown.trend.map(t => `<div><span class="num">${t.has_data ? usd(t.spent) : ""}</span><i class="${t.month === m.month ? "" : "soft"}" style="height:${Math.max(0, t.spent) / tall * 120}px"></i><small>${new Date(t.month + "-15T12:00").toLocaleDateString("en-US", { month: "short" })}</small></div>`).join("")}</div></div>` : ""}
+    <div class="card"><header><h2>Transactions</h2></header><div class="find"><input id="q" type="search" placeholder="Search" aria-label="Search this month's charges" value="${esc(state.query)}">
+        <select id="f" aria-label="Filter by category">${filterOptions(state.data.categories, state.filter, txs.filter(t => t.category_id === null).length)}</select></div><div id="total"></div>
+      <div class="rows" id="txs">${txs.map(t => `<div data-id="${t.id}">${tx(t)}</div>`).join("")}</div></div>`;
 }
 
 const web = url => /^https:\/\//i.test(url || "") ? esc(url) : "";
@@ -489,6 +496,14 @@ function delcat(b) {
   deleteCategorySheet(state.data.categories.find(c => String(c.id) === b.dataset.id), state.data.categories, e => change({ op: "category-delete", ...e }));
 }
 
+function pickTxs() {
+  const box = $("#txs");
+  if (!box) return;
+  const now = state.data.months[state.month].month, rows = state.data.transactions.filter(t => t.date.startsWith(now) && picked(t, state.data.categories, state.filter, state.query)), ids = new Set(rows.map(t => String(t.id)));
+  $$("#txs > div").forEach(d => { d.hidden = !ids.has(d.dataset.id); });
+  $("#total").innerHTML = rows.length ? totalLine(rows, state.filter, state.query) : `<p class="muted">${box.children.length ? "Nothing matches." : "Nothing added for this month."}</p>`;
+}
+
 // What the shared calendar and fitness screens need from this app.
 const openSheet = html => { const d = $("#sheet"); d.innerHTML = html; if (!d.open) d.showModal(); return d; };
 const saveEvent = (method, event, title) => change({ op: { POST: "event-add", PATCH: "event-edit", DELETE: "event-delete" }[method], name: title || event.title, event });
@@ -534,7 +549,7 @@ async function scan() {
 // ---------- Wiring ----------
 
 const attempt = async fn => { try { return await fn(); } catch (e) { toast(e instanceof Problem ? e.message : "Something went wrong. Try again."); } };
-const ACTIONS = { deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, category, delcat, ...CAL_ACTIONS, ...FIT_ACTIONS, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
+const ACTIONS = { rent: () => { state.noRent = !state.noRent; localStorage.setItem("noRent", state.noRent ? "1" : "0"); draw(); }, deltodo: b => change({ op: "todo-delete", todo: b.closest("li").dataset.todo }), scan, add, edit, limit, category, delcat, ...CAL_ACTIONS, ...FIT_ACTIONS, close: () => $("#sheet").close(), paste: () => connect($("#code").value), refresh: () => refresh(true),
   older: () => { state.month--; draw(); }, newer: () => { state.month++; draw(); } };
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]"), act = e.target.closest("[data-do]");
@@ -544,9 +559,10 @@ document.addEventListener("click", e => {
 document.addEventListener("input", e => {
   if (e.target.id !== "q") return;
   state.query = e.target.value;
-  $$("#txs > div").forEach(d => { d.hidden = !d.dataset.name.includes(state.query.toLowerCase()); });
+  pickTxs();
 });
 document.addEventListener("change", e => {
+  if (e.target.id === "f") { state.filter = e.target.value; pickTxs(); }
   const li = e.target.closest("[data-todo]");
   if (li) attempt(() => change({ op: "todo-tick", todo: li.dataset.todo, done: e.target.checked }));
 });
